@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#121019">
+  <meta name="description" content="Rock Scene — a free music player. Add your songs, download, stream free music and live radio. No ads, no limits.">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Rock Scene">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <title>Rock Scene</title>
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="viewTitle">Your Library</h1>
+  </header>
+
+  <main id="view" class="view"></main>
+
+  <div id="mini" class="mini hidden" data-act="openPlayer">
+    <div class="thumb" id="miniArt"></div>
+    <div class="meta"><div class="t" id="miniTitle"></div><div class="s" id="miniArtist"></div></div>
+    <button class="icon-btn" id="miniPlay" data-act="toggle" aria-label="Play or pause"></button>
+    <button class="icon-btn" data-act="next" aria-label="Next song"><svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M5 6.2v11.6a.8.8 0 0 0 1.2.7L15 12.7a.8.8 0 0 0 0-1.4L6.2 5.5a.8.8 0 0 0-1.2.7z"/><rect x="16.5" y="5" width="2.5" height="14" rx="1"/></svg></button>
+    <div class="mini-prog"><i id="miniProg"></i></div>
+  </div>
+
+  <nav class="tabs">
+    <button data-act="tab" data-tab="library"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 4v16M9 4v16M14 4.5l5.5 15"/></svg><span>Library</span></button>
+    <button data-act="tab" data-tab="discover"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg><span>Discover</span></button>
+    <button data-act="tab" data-tab="playlists"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg><span>Playlists</span></button>
+    <button data-act="tab" data-tab="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg><span>Settings</span></button>
+  </nav>
+
+  <section id="player" class="player hidden" aria-label="Now playing">
+    <div class="player-bg"></div>
+    <div class="player-inner">
+      <div class="player-top">
+        <button class="icon-btn" data-act="closePlayer" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg></button>
+        <span>Now playing</span>
+        <button class="icon-btn" data-act="moreCurrent" aria-label="More"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg></button>
+      </div>
+      <div class="p-art" id="pArt"></div>
+      <div class="p-info">
+        <div class="p-text"><div id="pTitle"></div><div id="pArtist"></div></div>
+        <button class="icon-btn" id="pFav" data-act="favCurrent" aria-label="Favorite"></button>
+      </div>
+      <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Seek">
+      <div class="times"><span id="tCur">0:00</span><span id="tDur"></span></div>
+      <div class="controls">
+        <button class="icon-btn" id="pShuffle" data-act="shuffle" aria-label="Shuffle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg></button>
+        <button class="icon-btn big" data-act="prev" aria-label="Previous"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.2v11.6a.8.8 0 0 1-1.2.7L9 12.7a.8.8 0 0 1 0-1.4l8.8-5.8a.8.8 0 0 1 1.2.7z"/><rect x="5" y="5" width="2.5" height="14" rx="1"/></svg></button>
+        <button class="play-btn" id="pPlay" data-act="toggle" aria-label="Play or pause"></button>
+        <button class="icon-btn big" data-act="next" aria-label="Next"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 6.2v11.6a.8.8 0 0 0 1.2.7L15 12.7a.8.8 0 0 0 0-1.4L6.2 5.5a.8.8 0 0 0-1.2.7z"/><rect x="16.5" y="5" width="2.5" height="14" rx="1"/></svg></button>
+        <button class="icon-btn" id="pRepeat" data-act="repeat" aria-label="Repeat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m17 1 4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg></button>
+      </div>
+      <div class="extras">
+        <button class="icon-btn" id="pDownload" data-act="dlCurrent" aria-label="Download"></button>
+        <button class="icon-btn" id="pSleep" data-act="sleep" aria-label="Sleep timer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+        <button class="icon-btn" data-act="queue" aria-label="Queue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h13M3 12h13M3 18h7"/><path d="M17 15v6l4-3z" fill="currentColor"/></svg></button>
+      </div>
+    </div>
+  </section>
+
+  <div id="sheet" class="sheet-wrap hidden"><div class="sheet"></div></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <input type="file" id="fileInput" accept="audio/*,.mp3,.m4a,.aac,.ogg,.opus,.flac,.wav" multiple hidden>
+  <input type="file" id="linkInput" accept="audio/*,.mp3,.m4a,.aac,.ogg,.opus,.flac,.wav" hidden>
+  <input type="file" id="spotifyInput" accept=".csv,.zip,.json,text/csv,application/zip,application/json" multiple hidden>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
