@@ -8,6 +8,13 @@ A free music player that runs on Android, iPhone and computers from one link. No
 - **Live radio**: thousands of radio stations worldwide (Bollywood, rock, lofi, news…), streaming only.
 - **Jamendo (optional)**: 600k+ Creative Commons songs. Needs a free Client ID from https://devportal.jamendo.com, pasted in Settings.
 - **Playback**: keeps playing when the phone is locked, with lock-screen and notification controls (play, pause, next, previous, seek).
+- **Mood mixes**: tap a mood (Happy, Chill, Sad, Romantic, Party, Workout, Focus, Sleep…). Pick a language (Hindi, English, Punjabi, Tamil, Telugu, no vocals) and a source (songs, live radio or Jamendo) to get a playlist you can play, shuffle or download.
+- **Find a song** (the mic button):
+  - *Song playing*: listens for 10 seconds and names the song. Works free for a few tries a day; a free AudD token (dashboard.audd.io) adds 300 more.
+  - *Hum a tune*: recognises humming or singing. Needs your own ACRCloud key (free 14-day trial).
+  - *Say words*: speak or type a line you remember to get matching songs with 30-second previews. Free, no key.
+  - From a result you can play the preview, find a free version to download, search radio, or save it to your list.
+- **One-tap downloads**: tap ⬇ next to any song in Discover to save it for offline play.
 - Playlists, favorites, queue, shuffle, repeat, sleep timer. It remembers where you stopped.
 - Export your playlists to a file and send it to a friend, who imports it in their own Rock Scene.
 

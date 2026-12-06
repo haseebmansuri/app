@@ -23,9 +23,13 @@ async function getJSON(url, signal) {
 
 /* ---------- Internet Archive ---------- */
 
-export async function archiveSearch(q, page = 1) {
-  const query = `(${q}) AND mediatype:(audio) AND -collection:(librivoxaudio OR podcasts OR podcasts_mirror OR oldtimeradio OR radioprograms OR audio_bookspoetry OR audio_religion OR audio_podcast OR audio_news)`;
-  const p = new URLSearchParams({ q: query, rows: '40', page: String(page), output: 'json' });
+const NOT_MUSIC = '-collection:(librivoxaudio OR podcasts OR podcasts_mirror OR oldtimeradio OR radioprograms OR audio_bookspoetry OR audio_religion OR audio_podcast OR audio_news)';
+// Stricter filter for mood mixes: only things tagged as music.
+export const MUSIC_ONLY = `${NOT_MUSIC} AND -subject:(quran OR sermon OR lecture OR audiobook OR ceramah OR podcast OR osho OR rajneesh OR gita OR bible OR course OR webinar OR kajian) AND (subject:(music OR songs OR song OR album OR instrumental OR beats) OR collection:(netlabels OR audio_music OR etree))`;
+
+export async function archiveSearch(q, page = 1, { strict = false, rows = 40 } = {}) {
+  const query = `(${q}) AND mediatype:(audio) AND ${strict ? MUSIC_ONLY : NOT_MUSIC}`;
+  const p = new URLSearchParams({ q: query, rows: String(rows), page: String(page), output: 'json' });
   ['identifier', 'title', 'creator', 'downloads'].forEach((f) => p.append('fl[]', f));
   p.append('sort[]', 'downloads desc');
   const data = await getJSON(`https://archive.org/advancedsearch.php?${p}`);
@@ -144,12 +148,36 @@ export async function radioSearch(q, countryCode) {
   return out;
 }
 
+// Stations matching any of the tags, optionally in one language (used by mood mixes).
+export async function radioTagSearch(tags, language = '') {
+  const base = { limit: '40', hidebroken: 'true', order: 'clickcount', reverse: 'true' };
+  const lists = await Promise.all(tags.slice(0, 3).map((tag) => {
+    const p = new URLSearchParams({ ...base, tag });
+    if (language) p.set('language', language);
+    return radioApi(`stations/search?${p}`).catch(() => []);
+  }));
+  const seen = new Set();
+  const out = [];
+  // Interleave so every tag gets a share of the top spots.
+  for (let k = 0; k < 40; k++) {
+    for (const l of lists) {
+      const s = l[k];
+      const url = s && (s.url_resolved || s.url || '');
+      if (!s || !url || seen.has(s.stationuuid)) continue;
+      if (pageIsHttps && !url.startsWith('https:')) continue;
+      seen.add(s.stationuuid);
+      out.push(stationToTrack(s));
+    }
+  }
+  return out.slice(0, 50);
+}
+
 /* ---------- Jamendo ---------- */
 
-export async function jamendoSearch(q, clientId) {
+export async function jamendoSearch(q, clientId, extra = {}) {
   if (!clientId) throw new Error('Add your free Jamendo client ID in Settings first.');
   const p = new URLSearchParams({
-    client_id: clientId, format: 'json', limit: '50', audioformat: 'mp32', order: 'popularity_total',
+    client_id: clientId, format: 'json', limit: '50', audioformat: 'mp32', order: 'popularity_total', ...extra,
   });
   if (q) p.set('search', q);
   const data = await getJSON(`https://api.jamendo.com/v3.0/tracks/?${p}`);

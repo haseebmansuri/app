@@ -4,6 +4,8 @@ import * as sources from './sources.js';
 import { Player } from './player.js';
 import { I } from './icons.js';
 import { parseSpotifyFiles, matchKey, norm, firstArtist, refId } from './spotify.js';
+import { MOODS, LANGS, moodById, moodMix } from './moods.js';
+import * as finder from './identify.js';
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -33,6 +35,13 @@ const state = {
   disc: { source: 'archive', query: '', results: null, loading: false, error: null, item: null, token: 0 },
   openPlaylist: null,
   downloads: new Map(), // track id -> progress 0..1
+  mood: { id: null, lang: settings.moodLang || '', source: 'archive', results: null, loading: false, error: null, token: 0 },
+  ident: {
+    mode: 'nearby', // nearby | hum | words
+    status: 'idle', // idle | listening | thinking | done | error
+    left: 0, transcript: '', results: null, error: null, ctrl: null,
+    history: JSON.parse(localStorage.getItem('rockscene:found') || '[]'),
+  },
 };
 const lists = {}; // list id -> array of tracks, for click handling
 const byId = (id) => state.tracks.find((t) => t.id === id);
@@ -241,6 +250,7 @@ async function importSpotify(files) {
 function findOnline(t) {
   const d = state.disc;
   state.tab = 'discover';
+  state.mood.id = null;
   d.source = 'archive';
   d.item = null;
   runSearch(`${norm(t.title)} ${norm(firstArtist(t.artist))}`.trim());
@@ -270,7 +280,9 @@ async function addToLibrary(t, quiet) {
 function setDownloadProgress(id) {
   const p = state.downloads.get(id);
   document.querySelectorAll('[data-dl]').forEach((el) => {
-    if (el.dataset.dl === id) el.textContent = p === undefined ? '' : Math.round(p * 100) + '%';
+    if (el.dataset.dl !== id) return;
+    if (el.classList.contains('dl-btn')) el.style.setProperty('--p', Math.round((p || 0) * 100));
+    else el.textContent = p === undefined ? '' : Math.round(p * 100) + '%';
   });
 }
 
@@ -278,6 +290,7 @@ async function downloadTrack(t, quiet) {
   t = libVersion(t);
   const wasInLib = !!byId(t.id);
   if (t.live) return toast("Live radio can't be downloaded");
+  if (t.preview) return toast('Previews can’t be downloaded — tap “Find a free version”');
   if (t.offline || state.downloads.has(t.id)) return;
   state.downloads.set(t.id, 0);
   render();
@@ -327,7 +340,7 @@ async function downloadTrack(t, quiet) {
 }
 
 async function downloadAll(tracks) {
-  const todo = tracks.filter((t) => !t.live && !libVersion(t).offline);
+  const todo = tracks.filter((t) => canDownload(libVersion(t)) && !libVersion(t).offline);
   if (!todo.length) return toast('Everything here is already downloaded');
   toast(`Downloading ${plural(todo.length, 'song')}…`);
   for (const t of todo) await downloadTrack(t, true);
@@ -437,6 +450,10 @@ function thumb(t, cls = 'thumb') {
   return `<div class="${cls}" data-letter="${letter}">${cov ? `<img src="${esc(cov)}" alt="" loading="lazy">` : ''}${t.live ? '<em class="live">LIVE</em>' : ''}</div>`;
 }
 
+const canDownload = (t) => !t.live && !t.preview && !t.ref && t.source !== 'local';
+const DL_LISTS = new Set(['item', 'disc', 'mood']); // lists that show a one-tap download button
+const RING = '<svg class="ring" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="14"/><circle class="fg" cx="18" cy="18" r="14" pathLength="100"/></svg>';
+
 function trackRow(t, listId, i) {
   const lt = libVersion(t);
   const playing = player.current?.id === t.id;
@@ -444,11 +461,15 @@ function trackRow(t, listId, i) {
   const sub = lt.ref
     ? [t.artist, 'not on device'].filter(Boolean).join(' · ')
     : [t.artist, t.duration ? fmt(t.duration) : ''].filter(Boolean).join(' · ');
-  return `<div class="row${playing ? ' playing' : ''}${lt.ref ? ' ref' : ''}" data-act="play" data-list="${listId}" data-i="${i}">
+  const tag = lt.ref ? `<span class="sp-tag">${lt.source === 'spotify' ? 'Spotify' : 'Saved'}</span>` : t.preview ? '<span class="sp-tag pv">30s preview</span>' : '';
+  const dlBtn = DL_LISTS.has(listId) && canDownload(lt) && !lt.offline
+    ? `<button class="icon-btn dl-btn${dl !== undefined ? ' busy' : ''}" data-act="dl" data-list="${listId}" data-i="${i}" data-dl="${esc(t.id)}" style="--p:${Math.round((dl || 0) * 100)}" aria-label="Download for offline">${dl !== undefined ? RING : I.download}</button>`
+    : `<span class="pct" data-dl="${esc(t.id)}">${dl !== undefined ? Math.round(dl * 100) + '%' : ''}</span>`;
+  return `<div class="row${playing ? ' playing' : ''}${lt.ref ? ' ref' : ''}" data-act="play" data-list="${listId}" data-i="${i}" style="--i:${Math.min(i, 14)}">
     ${thumb(t)}
     <div class="meta"><div class="t">${playing ? `<span class="eq${player.playing ? ' on' : ''}"><i></i><i></i><i></i></span>` : ''}${esc(t.title)}</div>
-      <div class="s">${lt.ref ? '<span class="sp-tag">Spotify</span>' : ''}${lt.offline ? `<span class="badge" title="Downloaded">${I.check}</span>` : ''}${lt.fav && !lt.ref ? `<span class="badge fav">${I.heartFill}</span>` : ''}${esc(sub)}</div></div>
-    <span class="pct" data-dl="${esc(t.id)}">${dl !== undefined ? Math.round(dl * 100) + '%' : ''}</span>
+      <div class="s">${tag}${lt.offline ? `<span class="badge" title="Downloaded">${I.check}</span>` : ''}${lt.fav && !lt.ref ? `<span class="badge fav">${I.heartFill}</span>` : ''}${esc(sub)}</div></div>
+    ${dlBtn}
     <button class="icon-btn" data-act="menu" data-list="${listId}" data-i="${i}" aria-label="More options">${I.more}</button>
   </div>`;
 }
@@ -462,8 +483,9 @@ function trackList(tracks, listId, empty = '') {
 function trackMenu(t, listId) {
   const lt = libVersion(t);
   if (lt.ref) return refMenu(lt, listId);
+  if (t.preview) return previewMenu(t);
   const inLib = !!byId(t.id);
-  const canDl = !t.live && t.source !== 'local';
+  const canDl = canDownload(lt);
   const pl = listId === 'pl' && state.openPlaylist;
   menu(t.title, [
     { label: 'Play next', icon: 'next', fn: () => { player.playNext(lt); toast('Plays next'); } },
@@ -512,13 +534,21 @@ async function removeFromPlaylist(id, trackId) {
 }
 
 /* ---------------- views ---------------- */
-const TITLES = { library: 'Your Library', discover: 'Discover', playlists: 'Playlists', settings: 'Settings' };
+const TITLES = { library: 'Your Library', discover: 'Discover', identify: 'Find a song', playlists: 'Playlists', settings: 'Settings' };
 
-function render() {
+let enterTimer;
+function render(animate = false) {
   $('#viewTitle').textContent = TITLES[state.tab];
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
   const view = $('#view');
-  const html = { library: viewLibrary, discover: viewDiscover, playlists: viewPlaylists, settings: viewSettings }[state.tab]();
+  if (animate) { // replay the entrance animation only when the screen really changes
+    view.classList.remove('enter');
+    void view.offsetWidth;
+    view.classList.add('enter');
+    clearTimeout(enterTimer);
+    enterTimer = setTimeout(() => view.classList.remove('enter'), 900);
+  } else view.classList.remove('enter'); // a quick re-render shouldn't make the screen fade in again
+  const html = { library: viewLibrary, discover: viewDiscover, identify: viewIdentify, playlists: viewPlaylists, settings: viewSettings }[state.tab]();
   const focusId = document.activeElement?.id;
   const caret = document.activeElement?.selectionStart;
   view.innerHTML = html;
@@ -552,7 +582,7 @@ function filteredLibrary() {
 function viewLibrary() {
   const ts = filteredLibrary();
   const chips = [['all', 'All'], ['offline', 'Downloaded'], ['fav', 'Favorites'], ['stream', 'Online'], ['radio', 'Radio']];
-  if (state.tracks.some((t) => t.ref)) chips.push(['spotify', 'Spotify (to find)']);
+  if (state.tracks.some((t) => t.ref)) chips.push(['spotify', 'To find']);
   const install = deferredInstall && !settings.hideInstall
     ? `<div class="banner"><span>${I.download}</span><div><b>Install Rock Scene</b><small>Add it to your home screen like a normal app.</small></div><button class="btn primary sm" data-act="install">Install</button><button class="icon-btn" data-act="hideInstall" aria-label="Dismiss">${I.x}</button></div>` : '';
   const empty = state.tracks.length
@@ -576,25 +606,79 @@ const QUICK = {
   jamendo: ['rock', 'lofi', 'chill', 'pop', 'acoustic', 'electronic', 'piano', 'hip hop', 'indian', 'cinematic'],
 };
 
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? 'Late-night vibes' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+}
+
+const skeleton = (n = 6) => `<div class="list">${'<div class="row skel"><div class="thumb"></div><div class="meta"><div class="t"></div><div class="s"></div></div></div>'.repeat(n)}</div>`;
+
 function viewDiscover() {
   const d = state.disc;
   if (d.item) return viewArchiveItem(d.item);
+  if (state.mood.id) return viewMood();
   const segs = [['archive', 'Free music', I.music], ['radio', 'Live radio', I.radio], ['jamendo', 'Jamendo', I.cloud]];
   const hint = {
     archive: 'Millions of free & legal tracks from the Internet Archive: public domain, Creative Commons, netlabels and live concerts. Stream or download.',
     radio: 'Thousands of live radio stations worldwide, many playing the latest hits. Stream only.',
     jamendo: 'Creative Commons songs from independent artists. Stream or download. Needs a free key (Settings).',
   }[d.source];
+  const searching = d.loading || d.error || d.results;
+  const home = `<section class="hero"><p class="eyebrow">${greeting()}</p><h2>What’s the mood?</h2></section>
+    <div class="mood-grid">${MOODS.map((m, k) => `<button class="mood-card" data-act="openMood" data-v="${m.id}" style="--c1:${m.colors[0]};--c2:${m.colors[1]};--i:${k}"><span class="mood-emoji">${m.emoji}</span><b>${m.label}</b><small>${m.sub}</small></button>`).join('')}</div>
+    <button class="promo" data-act="tab" data-tab="identify"><span class="promo-ic">${I.mic}</span><div><b>Song stuck in your head?</b><small>Hum it, say the words, or let Rock Scene listen.</small></div>${I.back.replace('<svg', '<svg style="transform:scaleX(-1)"')}</button>`;
   return `<div class="seg">${segs.map(([k, l, ic]) => `<button class="${d.source === k ? 'on' : ''}" data-act="discSource" data-v="${k}">${ic}<span>${l}</span></button>`).join('')}</div>
-    <form class="toolbar" id="discForm"><label class="search">${I.search}<input id="discSearch" type="search" enterkeyhint="search" placeholder="${d.source === 'radio' ? 'Station name or genre' : 'Song, artist or genre'}" value="${esc(d.query)}" autocomplete="off"></label><button class="btn primary sm">Go</button></form>
+    <form class="toolbar" id="discForm"><label class="search">${I.search}<input id="discSearch" type="search" enterkeyhint="search" placeholder="${d.source === 'radio' ? 'Station name or genre' : 'Song, artist or genre'}" value="${esc(d.query)}" autocomplete="off"></label>${searching ? `<button type="button" class="icon-btn" data-act="clearSearch" aria-label="Back to moods">${I.x}</button>` : ''}<button class="btn primary sm">Go</button></form>
     <div class="chips">${QUICK[d.source].map((q) => `<button class="chip${d.query === q ? ' on' : ''}" data-act="quick" data-v="${esc(q)}">${esc(q)}</button>`).join('')}</div>
-    <p class="hint">${hint}</p>
-    <div id="discResults">${discResults()}</div>`;
+    ${searching ? `<p class="hint">${hint}</p><div id="discResults">${discResults()}</div>` : home}`;
+}
+
+function viewMood() {
+  const s = state.mood;
+  const m = moodById(s.id);
+  const srcs = [['archive', 'Songs', I.music], ['radio', 'Radio', I.radio], ['jamendo', 'Jamendo', I.cloud]];
+  const list = s.results || [];
+  let body;
+  if (s.loading) body = `<p class="hint center mixing">${I.sparkle} Mixing your ${esc(m.label.toLowerCase())} playlist…</p>${skeleton(7)}`;
+  else if (s.error) {
+    const needKey = s.source === 'jamendo' && !settings.jamendoId;
+    body = `<div class="empty"><p>${esc(s.error)}</p>${needKey ? '<button class="btn primary" data-act="tab" data-tab="settings">Open Settings</button>' : '<button class="btn ghost" data-act="moodRefresh">Try again</button>'}</div>`;
+  } else if (s.results && !list.length) body = '<div class="empty"><p>Nothing found for this mix. Try another language or source.</p></div>';
+  else {
+    const songs = s.source !== 'radio';
+    body = `<div class="actions wrap">
+        ${songs ? `<button class="btn round" data-act="playAll" data-list="mood">${I.play}<span>Play mix</span></button><button class="btn ghost round" data-act="shuffleAll" data-list="mood">${I.shuffle}<span>Shuffle</span></button><button class="btn ghost round" data-act="downloadList" data-list="mood">${I.download}<span>Download all</span></button>` : ''}
+        <button class="btn ghost round" data-act="moodRefresh" data-v="fresh">${I.refresh}<span>New mix</span></button></div>
+      ${songs ? '' : '<p class="hint">Tap a station to tune in.</p>'}
+      ${trackList(list, 'mood')}`;
+  }
+  return `<button class="back" data-act="closeMood">${I.back}<span>All moods</span></button>
+    <div class="mood-hero" style="--c1:${m.colors[0]};--c2:${m.colors[1]}"><span class="mood-emoji">${m.emoji}</span><div><h2>${esc(m.label)}</h2><p>${esc(m.sub)}</p></div></div>
+    <div class="chips">${LANGS.map((l) => `<button class="chip${s.lang === l.id ? ' on' : ''}" data-act="moodLang" data-v="${l.id}">${esc(l.label)}</button>`).join('')}</div>
+    <div class="seg">${srcs.map(([k, l, ic]) => `<button class="${s.source === k ? 'on' : ''}" data-act="moodSource" data-v="${k}">${ic}<span>${l}</span></button>`).join('')}</div>
+    <div id="moodResults">${body}</div>`;
+}
+
+async function runMood(fresh = false) {
+  const s = state.mood;
+  const tok = ++s.token;
+  s.loading = true; s.error = null; s.results = null;
+  render();
+  try {
+    const r = await moodMix(s.id, { lang: s.lang, source: s.source, jamendoId: settings.jamendoId, fresh });
+    if (tok !== s.token) return;
+    s.results = r;
+  } catch (e) {
+    if (tok !== s.token) return;
+    s.error = e.message === 'Failed to fetch' ? 'No internet connection, or the source is down.' : e.message;
+  }
+  s.loading = false;
+  if (state.tab === 'discover' && state.mood.id) render(true);
 }
 
 function discResults() {
   const d = state.disc;
-  if (d.loading) return `<div class="loading"><span class="spin"></span>Searching…</div>`;
+  if (d.loading) return d.source === 'archive' ? `<div class="grid">${'<div class="card skel"><div class="card-art"></div><div class="card-t"></div></div>'.repeat(6)}</div>` : skeleton(8);
   if (d.error) {
     const needKey = d.source === 'jamendo' && !settings.jamendoId;
     return `<div class="empty"><p>${esc(d.error)}</p>${needKey ? `<button class="btn primary" data-act="tab" data-tab="settings">Open Settings</button>` : `<button class="btn ghost" data-act="retry">Try again</button>`}</div>`;
@@ -627,6 +711,185 @@ function viewArchiveItem(item) {
       <button class="btn ghost round" data-act="downloadList" data-list="item">${I.download}<span>Download all</span></button>
       <a class="btn ghost round" href="https://archive.org/details/${encodeURIComponent(item.id)}" target="_blank" rel="noopener">Source</a></div>` : ''}
     ${trackList(tracks, 'item', `<div class="empty"><p>No playable MP3 files in this item.</p></div>`)}`;
+}
+
+/* ---------------- find a song (identify) ---------------- */
+const ID_MODES = [['nearby', 'Song playing', I.wave], ['hum', 'Hum a tune', I.mic], ['words', 'Say words', I.type]];
+const acrReady = () => !!(settings.acrHost && settings.acrKey && settings.acrSecret);
+const buzz = (ms = 10) => { try { navigator.vibrate?.(ms); } catch { /* unsupported */ } };
+
+function foundTrack(x) {
+  return {
+    id: 'pv:' + (x.itunesId || matchKey(x.title, x.artist)), title: x.title, artist: x.artist || '', album: x.album || '',
+    cover: x.cover || '', url: x.preview || '', link: x.link || '', duration: x.preview ? 30 : 0, source: 'preview', preview: true,
+  };
+}
+
+function viewIdentify() {
+  const s = state.ident;
+  const busy = s.status === 'listening' || s.status === 'thinking';
+  const hint = {
+    nearby: 'Hold your phone near the music. It listens for 10 seconds.',
+    hum: 'Hum, whistle or sing the tune for about 12 seconds.',
+    words: 'Say or sing a line you remember. Most songs are named after their chorus.',
+  }[s.mode];
+  const status = s.status === 'listening'
+    ? (s.mode === 'words' ? 'Listening… speak now' : `Listening… ${Math.ceil(s.left)}s`)
+    : s.status === 'thinking' ? 'Finding your song…' : s.mode === 'words' ? 'Tap and speak' : 'Tap to listen';
+  const needKey = s.mode === 'hum' && !acrReady();
+  const keyCard = needKey ? `<div class="card-box key-card"><h3>${I.sparkle} Humming needs a free key</h3>
+      <p>Recognising a hummed tune needs ACRCloud, which has a free 14-day trial. Songs playing nearby and words work without any key.</p>
+      <ol class="steps"><li>Sign up at <a href="https://console.acrcloud.com/signup" target="_blank" rel="noopener">console.acrcloud.com</a>.</li>
+      <li>Create an <b>Audio &amp; Video Recognition</b> project with the <b>Humming</b> and <b>ACRCloud Music</b> buckets.</li>
+      <li>Copy its <b>Host</b>, <b>Access Key</b> and <b>Access Secret</b> into Settings.</li></ol>
+      <button class="btn primary" data-act="finderSettings">Open Settings</button></div>` : '';
+  const words = s.mode === 'words' ? `<form id="wordsForm" class="toolbar words"><label class="search">${I.type}<input id="wordsInput" placeholder="…or type the words you remember" value="${esc(s.transcript)}" autocomplete="off" enterkeyhint="search"></label><button class="btn primary sm">Find</button></form>` : '';
+  let results = '';
+  if (s.status === 'error') results = `<div class="empty"><p>${esc(s.error)}</p></div>`;
+  else if (s.status === 'done' && s.results) {
+    results = s.results.length
+      ? `<h3 class="section-h">${s.results.length === 1 ? 'We found it' : 'Best matches'}</h3>${s.results.length === 1 ? foundHero(s.results[0]) : ''}${trackList(s.results, 'found')}`
+      : `<div class="empty"><p>${s.mode === 'words' ? 'No songs match those words. Try a different line.' : 'No match this time. Get closer to the music, or try again.'}</p></div>`;
+  }
+  const hist = s.history.length && !busy
+    ? `<h3 class="section-h">Recently found <button class="link-btn" data-act="clearFound">Clear</button></h3>${trackList(s.history.map(foundTrack), 'hist')}` : '';
+  return `<div class="seg">${ID_MODES.map(([k, l, ic]) => `<button class="${s.mode === k ? 'on' : ''}" data-act="idMode" data-v="${k}" ${busy ? 'disabled' : ''}>${ic}<span>${l}</span></button>`).join('')}</div>
+    <div class="id-stage ${s.status}">
+      <button id="micBtn" class="mic-btn ${s.status}" data-act="idToggle" ${needKey || s.status === 'thinking' ? 'disabled' : ''} aria-label="${s.status === 'listening' ? 'Stop' : 'Start listening'}">
+        <span class="pulse r1"></span><span class="pulse r2"></span><span class="pulse r3"></span>
+        <span class="mic-core">${s.status === 'listening' ? I.stop : s.status === 'thinking' ? '<span class="spin big"></span>' : I.mic}</span>
+      </button>
+      <div class="id-status" id="idStatus">${status}</div>
+      <p class="hint center">${hint}</p>
+    </div>
+    ${keyCard}${words}${results}${hist}`;
+}
+
+function foundHero(t) {
+  return `<div class="found-hero">${thumb(t, 'found-art')}<div><h2>${esc(t.title)}</h2><p>${esc(t.artist)}${t.album ? ' · ' + esc(t.album) : ''}</p>
+    <div class="row-btns">${t.url ? `<button class="btn primary sm" data-act="play" data-list="found" data-i="0">${I.play}<span>Preview</span></button>` : ''}
+    <button class="btn ghost sm" data-act="findFree" data-list="found" data-i="0">${I.search}<span>Free version</span></button>
+    <button class="btn ghost sm" data-act="menu" data-list="found" data-i="0">${I.more}<span>More</span></button></div></div></div>`;
+}
+
+function previewMenu(t) {
+  menu(t.title, [
+    t.url && { label: 'Play 30-second preview', icon: 'play', fn: () => player.playList([t], 0) },
+    { label: 'Find a free version to download', icon: 'search', fn: () => findOnline(t) },
+    { label: 'Search live radio for this artist', icon: 'radio', fn: () => { state.tab = 'discover'; state.mood.id = null; state.disc.source = 'radio'; runSearch(firstArtist(t.artist) || t.title); } },
+    { label: 'Save to my list (add the file later)', icon: 'plus', fn: () => saveFound(t) },
+    { label: 'Search on YouTube', icon: 'external', fn: () => window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(`${t.title} ${t.artist}`)}`, '_blank', 'noopener') },
+    t.link && { label: 'Open song page', icon: 'external', fn: () => window.open(t.link, '_blank', 'noopener') },
+  ], t.artist);
+}
+
+async function saveFound(t) {
+  const id = 'fd:' + matchKey(t.title, t.artist);
+  if (byId(id)) return toast('Already in your list');
+  const ref = { id, source: 'found', ref: true, title: t.title, artist: t.artist, album: t.album, cover: t.cover, duration: 0, addedAt: Date.now() };
+  await saveTrack(ref);
+  toast('Saved to Library → “To find”. Add the song file later and it matches automatically.', 4000);
+}
+
+function pushHistory(x) {
+  const h = state.ident.history.filter((y) => !(y.title === x.title && y.artist === x.artist));
+  h.unshift({ title: x.title, artist: x.artist, album: x.album, cover: x.cover, preview: x.preview || x.url, link: x.link, at: Date.now() });
+  state.ident.history = h.slice(0, 30);
+  localStorage.setItem('rockscene:found', JSON.stringify(state.ident.history));
+}
+
+function showFound(list) {
+  const s = state.ident;
+  s.results = list.map(foundTrack);
+  s.status = 'done';
+  if (list.length) { pushHistory(list[0]); buzz([20, 40, 20]); }
+  render(true);
+}
+
+function idFail(e) {
+  const s = state.ident;
+  s.ctrl = null;
+  s.status = 'error';
+  s.error = e.name === 'NotAllowedError' ? 'Microphone permission was blocked. Allow the mic for this site in your browser settings.'
+    : e.message === 'Failed to fetch' ? 'No internet connection.' : e.message;
+  render();
+}
+
+async function enrich(list) {
+  // Fill in a missing cover / 30-second preview from iTunes.
+  return Promise.all(list.map(async (x, k) => {
+    if (k > 3 || (x.cover && x.preview)) return x;
+    try {
+      const [m] = await finder.itunesSearch(`${x.title} ${firstArtist(x.artist)}`, guessCountry());
+      return m ? { ...x, cover: x.cover || m.cover, preview: x.preview || m.preview, link: x.link || m.link, itunesId: x.itunesId || m.itunesId } : x;
+    } catch { return x; }
+  }));
+}
+
+async function idToggle() {
+  const s = state.ident;
+  if (s.status === 'listening') { s.cancel = true; s.ctrl?.stop(); return; }
+  if (s.status === 'thinking') return;
+  buzz();
+  if (s.mode === 'words') return wordsListen();
+  if (!finder.micSupported()) return toast('This browser can’t record audio');
+  if (s.mode === 'hum' && !acrReady()) return toast('Add your ACRCloud key in Settings first');
+  if (player.playing) player.audio.pause(); // don't let the mic hear Rock Scene itself
+  const secs = s.mode === 'hum' ? 12 : 10;
+  Object.assign(s, { status: 'listening', results: null, error: null, left: secs, cancel: false });
+  render();
+  try {
+    s.ctrl = finder.record(secs, (lvl, left) => {
+      s.left = left;
+      $('#micBtn')?.style.setProperty('--lvl', lvl.toFixed(2));
+      const st = $('#idStatus');
+      if (st) st.textContent = `Listening… ${Math.ceil(left)}s`;
+    });
+    const blob = await s.ctrl.done;
+    s.ctrl = null;
+    if (s.cancel) { s.status = 'idle'; render(); return; }
+    s.status = 'thinking';
+    render();
+    const res = s.mode === 'hum'
+      ? await enrich(await finder.acrRecognize(blob, { host: settings.acrHost, key: settings.acrKey, secret: settings.acrSecret }))
+      : await enrich(await finder.auddRecognize(blob, settings.auddToken || ''));
+    showFound(res);
+  } catch (e) { idFail(e); }
+}
+
+async function wordsListen() {
+  const s = state.ident;
+  if (!finder.speechSupported()) { $('#wordsInput')?.focus(); return toast('Voice typing isn’t available in this browser — type the words instead', 3500); }
+  Object.assign(s, { status: 'listening', transcript: '', results: null, error: null, cancel: false });
+  render();
+  try {
+    s.ctrl = finder.listenWords(navigator.language || 'en-IN', (text) => {
+      s.transcript = text;
+      const el = $('#wordsInput');
+      if (el) el.value = text;
+    });
+    const text = await s.ctrl.done;
+    s.ctrl = null;
+    if (s.cancel && !text) { s.status = 'idle'; render(); return; }
+    if (!text) { s.status = 'idle'; render(); return toast('Didn’t catch that — try again'); }
+    await wordsSearch(text);
+  } catch (e) { idFail(e); }
+}
+
+async function wordsSearch(text) {
+  const s = state.ident;
+  s.transcript = text;
+  s.status = 'thinking';
+  render();
+  try {
+    let res = await finder.itunesSearch(text, guessCountry());
+    if (!res.length) res = await finder.itunesSearch(text);
+    if (!res.length) { // drop filler words and try the most distinctive part
+      const short = norm(text).split(' ').filter((w) => w.length > 2).slice(0, 5).join(' ');
+      if (short && short !== norm(text)) res = await finder.itunesSearch(short);
+    }
+    showFound(res.slice(0, 15));
+  } catch (e) { idFail(e); }
 }
 
 function viewPlaylists() {
@@ -689,6 +952,7 @@ function viewSettings() {
 
   <section class="card-box"><h3>Storage</h3>
     <p>${used}<br>${plural(nOffline, 'song')} saved on this device.</p>
+    <p class="muted">To download: open a song list in Discover (free music, a mood mix or Jamendo) and tap ${I.download.replace('width="24" height="24"', 'style="width:15px;height:15px;vertical-align:-2px"')} next to a song, or “Download all”. Downloaded songs play with no internet.</p>
     <p class="muted">${state.persisted ? '✓ Protected: your phone won’t auto-delete these songs.' : 'Not yet protected from automatic cleanup.'}</p>
     ${state.persisted ? '' : `<button class="btn ghost" data-act="persist">Protect my downloads</button>`}</section>
 
@@ -697,6 +961,17 @@ function viewSettings() {
     <form id="jamendoForm" class="toolbar"><label class="search"><input id="jamendoId" placeholder="Client ID" value="${esc(settings.jamendoId || '')}" autocomplete="off"></label><button class="btn primary sm">Save</button></form></section>
 
   ${spotifySection()}
+
+  <section class="card-box" id="finderBox"><h3>Song finder (optional keys)</h3>
+    <p><b>Song playing nearby</b> works without a key for a few tries a day. For more, get a free token (300 tries) at <a href="https://dashboard.audd.io/" target="_blank" rel="noopener">dashboard.audd.io</a>.</p>
+    <form id="auddForm" class="toolbar"><label class="search"><input id="auddToken" placeholder="AudD API token" value="${esc(settings.auddToken || '')}" autocomplete="off"></label><button class="btn primary sm">Save</button></form>
+    <p style="margin-top:12px"><b>Humming</b> needs an ACRCloud project (free 14-day trial at <a href="https://console.acrcloud.com/signup" target="_blank" rel="noopener">console.acrcloud.com</a>) with the Humming bucket.</p>
+    <form id="acrForm" class="stack">
+      <label class="search"><input id="acrHost" placeholder="Host, e.g. identify-ap-southeast-1.acrcloud.com" value="${esc(settings.acrHost || '')}" autocomplete="off"></label>
+      <label class="search"><input id="acrKey" placeholder="Access Key" value="${esc(settings.acrKey || '')}" autocomplete="off"></label>
+      <label class="search"><input id="acrSecret" type="password" placeholder="Access Secret" value="${esc(settings.acrSecret || '')}" autocomplete="off"></label>
+      <button class="btn primary sm">Save</button></form>
+    <p class="muted">Keys are saved only on this device.</p></section>
 
   <section class="card-box"><h3>Backup & send to a friend</h3>
     <p>Export your online songs, radio stations and playlists to a file. Your friend imports it in their Rock Scene. (Songs added from your phone stay on your phone.)</p>
@@ -748,7 +1023,10 @@ function renderPlayerUI() {
   $('#pShuffle').classList.toggle('on', player.shuffle);
   $('#pRepeat').classList.toggle('on', player.repeat !== 'off');
   $('#pRepeat').dataset.one = player.repeat === 'one' ? '1' : '';
-  const canDl = !t.live && t.source !== 'local';
+  const canDl = canDownload(lt);
+  $('#player').classList.toggle('paused', !player.playing);
+  mini.classList.toggle('on', player.playing);
+  applyTint(cov);
   $('#pDownload').style.visibility = canDl ? 'visible' : 'hidden';
   $('#pDownload').classList.toggle('on', !!lt.offline);
   $('#pDownload').innerHTML = lt.offline ? I.check : I.download;
@@ -757,6 +1035,36 @@ function renderPlayerUI() {
   renderTime();
   // eq animation in rows
   document.querySelectorAll('.eq').forEach((e) => e.classList.toggle('on', player.playing));
+}
+
+// Colour the player and mini player from the cover art (only possible when the image allows it).
+let tintFor = null;
+function applyTint(url) {
+  if (url === tintFor) return;
+  tintFor = url;
+  const set = (rgb) => ['#player', '#mini'].forEach((s) => (rgb ? $(s).style.setProperty('--tint', rgb) : $(s).style.removeProperty('--tint')));
+  if (!url || /archive\.org/.test(url)) return set(null); // archive.org images block colour reading
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    if (tintFor !== url) return;
+    try {
+      const c = document.createElement('canvas');
+      c.width = c.height = 12;
+      const g = c.getContext('2d');
+      g.drawImage(img, 0, 0, 12, 12);
+      const px = g.getImageData(0, 0, 12, 12).data;
+      let r = 0, gr = 0, b = 0, n = 0;
+      for (let k = 0; k < px.length; k += 4) {
+        const mx = Math.max(px[k], px[k + 1], px[k + 2]), mn = Math.min(px[k], px[k + 1], px[k + 2]);
+        const w = 1 + (mx - mn) / 32; // favour colourful pixels over grey ones
+        r += px[k] * w; gr += px[k + 1] * w; b += px[k + 2] * w; n += w;
+      }
+      set(`${Math.round(r / n)} ${Math.round(gr / n)} ${Math.round(b / n)}`);
+    } catch { set(null); }
+  };
+  img.onerror = () => tintFor === url && set(null);
+  img.src = url;
 }
 
 let seeking = false;
@@ -831,7 +1139,7 @@ async function runSearch(q) {
     d.error = e.message === 'Failed to fetch' ? 'No internet connection, or the source is down.' : e.message;
   }
   d.loading = false;
-  if (state.tab === 'discover') { $('#discResults') ? ($('#discResults').innerHTML = discResults()) : render(); }
+  if (state.tab === 'discover' && !state.mood.id) render(true);
 }
 
 function guessCountry() {
@@ -854,7 +1162,7 @@ async function openItem(id) {
   } catch (e) {
     if (d.item?.id === id) d.item = { ...base, loading: false, error: e.message };
   }
-  render();
+  render(true);
 }
 
 /* ---------------- export / import ---------------- */
@@ -904,7 +1212,18 @@ function listFromEl(el) {
 }
 
 const actions = {
-  tab: (el) => { state.tab = el.dataset.tab; render(); window.scrollTo(0, 0); },
+  tab: (el) => {
+    const s = state.ident;
+    if (el.dataset.tab !== 'identify' && s.ctrl) { s.cancel = true; s.ctrl.stop(); }
+    if (state.tab === el.dataset.tab) { // tapping the current tab goes back to its start
+      if (state.tab === 'discover') { state.mood.id = null; state.disc.item = null; }
+      if (state.tab === 'playlists') state.openPlaylist = null;
+    }
+    buzz(5);
+    state.tab = el.dataset.tab;
+    render(true);
+    window.scrollTo(0, 0);
+  },
   play: (el) => {
     const list = listFromEl(el);
     const i = +el.dataset.i;
@@ -912,9 +1231,11 @@ const actions = {
     if (!t) return;
     if (player.current?.id === t.id) return player.toggle();
     if (libVersion(t).ref) return refMenu(libVersion(t), el.dataset.list);
+    if (t.preview && !t.url) return previewMenu(t);
+    buzz(6);
     // Radio: play just the station. Songs: play the whole list from here (skipping Spotify placeholders).
     if (t.live) return player.playList([libVersion(t)], 0);
-    const playable = list.map(libVersion).filter((x) => !x.ref && !x.live);
+    const playable = list.map(libVersion).filter((x) => !x.ref && !x.live && (!x.preview || x.url));
     player.playList(playable, Math.max(0, playable.findIndex((x) => x.id === t.id)));
   },
   menu: (el) => { const t = listFromEl(el)[+el.dataset.i]; if (t) trackMenu(t, el.dataset.list); },
@@ -924,6 +1245,18 @@ const actions = {
     if (player.shuffle) player.toggleShuffle();
     player.playList(l, 0);
   },
+  dl: (el) => { const t = listFromEl(el)[+el.dataset.i]; if (t) { buzz(6); downloadTrack(t); } },
+  findFree: (el) => { const t = listFromEl(el)[+el.dataset.i]; if (t) findOnline(t); },
+  openMood: (el) => { buzz(6); Object.assign(state.mood, { id: el.dataset.v }); runMood(); window.scrollTo(0, 0); },
+  closeMood: () => { state.mood.id = null; state.mood.token++; render(true); window.scrollTo(0, 0); },
+  moodLang: (el) => { state.mood.lang = el.dataset.v; settings.moodLang = el.dataset.v; saveSettings(); runMood(); },
+  moodSource: (el) => { if (state.mood.source === el.dataset.v) return; state.mood.source = el.dataset.v; runMood(); },
+  moodRefresh: (el) => runMood(el.dataset.v === 'fresh'),
+  clearSearch: () => { Object.assign(state.disc, { query: '', results: null, error: null, loading: false }); state.disc.token++; render(true); },
+  idMode: (el) => { const s = state.ident; if (s.ctrl) return; Object.assign(s, { mode: el.dataset.v, status: 'idle', results: null, error: null }); render(); },
+  idToggle: () => idToggle(),
+  clearFound: () => { state.ident.history = []; localStorage.removeItem('rockscene:found'); render(); },
+  finderSettings: async () => { state.tab = 'settings'; render(true); await updateStorageInfo(); render(); $('#finderBox')?.scrollIntoView({ block: 'start' }); },
   importSpotify: () => $('#spotifyInput').click(),
   spotifyHelp: async () => {
     state.tab = 'settings';
@@ -957,10 +1290,10 @@ const actions = {
   quick: (el) => runSearch(el.dataset.v),
   retry: () => runSearch(),
   openItem: (el) => openItem(el.dataset.id),
-  closeItem: () => { state.disc.item = null; render(); },
+  closeItem: () => { state.disc.item = null; render(true); },
   newPlaylist: () => createPlaylist(),
-  openPlaylist: (el) => { state.openPlaylist = el.dataset.id; render(); window.scrollTo(0, 0); },
-  closePlaylist: () => { state.openPlaylist = null; render(); },
+  openPlaylist: (el) => { state.openPlaylist = el.dataset.id; render(true); window.scrollTo(0, 0); },
+  closePlaylist: () => { state.openPlaylist = null; render(true); },
   smartList: (el) => { state.tab = 'library'; state.lib.filter = el.dataset.v; render(); },
   renamePlaylist: async () => {
     const p = state.playlists.find((x) => x.id === state.openPlaylist);
@@ -1031,6 +1364,24 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('submit', (e) => {
   if (e.target.id === 'discForm') { e.preventDefault(); const q = $('#discSearch').value.trim(); $('#discSearch').blur(); runSearch(q); }
+  if (e.target.id === 'wordsForm') {
+    e.preventDefault();
+    const q = $('#wordsInput').value.trim();
+    $('#wordsInput').blur();
+    if (q && !state.ident.ctrl) wordsSearch(q);
+  }
+  if (e.target.id === 'auddForm') {
+    e.preventDefault();
+    settings.auddToken = $('#auddToken').value.trim();
+    saveSettings();
+    toast(settings.auddToken ? 'AudD token saved' : 'AudD token removed');
+  }
+  if (e.target.id === 'acrForm') {
+    e.preventDefault();
+    ['acrHost', 'acrKey', 'acrSecret'].forEach((k) => (settings[k] = $('#' + k).value.trim()));
+    saveSettings();
+    toast(acrReady() ? 'ACRCloud key saved — humming is ready' : 'Fill in all three ACRCloud fields');
+  }
   if (e.target.id === 'jamendoForm') {
     e.preventDefault();
     settings.jamendoId = $('#jamendoId').value.trim();
