@@ -63,17 +63,21 @@ async function loadLibrary() {
   }));
 }
 
-async function saveTrack(t) {
+// quiet: background bookkeeping (e.g. preview lookups) that shouldn't trigger a sync upload.
+async function saveTrack(t, quiet = false) {
   const clean = { ...t };
   delete clean.blob;
+  if (!quiet) clean.mod = Date.now();
   await db.put('tracks', clean);
   const i = state.tracks.findIndex((x) => x.id === t.id);
   if (i >= 0) state.tracks[i] = clean; else state.tracks.push(clean);
   player.refreshTrack(clean);
+  if (!quiet) markDirty();
   return clean;
 }
 
-async function savePlaylist(p) {
+async function savePlaylist(p, quiet = false) {
+  if (!quiet) { p = { ...p, mod: Date.now() }; markDirty(); }
   await db.put('playlists', p);
   const i = state.playlists.findIndex((x) => x.id === p.id);
   if (i >= 0) state.playlists[i] = p; else state.playlists.push(p);
@@ -240,7 +244,9 @@ async function importSpotify(files) {
     await savePlaylist(ex ? { ...ex, trackIds: [...new Set([...ids, ...ex.trackIds])] } : { id: 'pl:' + uid(), name: pl.name, trackIds: ids, createdAt: Date.now(), spotify: true });
   }
   if (newRefs.size) {
+    for (const r of newRefs.values()) r.mod = now;
     await db.putMany('tracks', [...newRefs.values()]);
+    markDirty();
     const have = new Set(state.tracks.map((t) => t.id));
     state.tracks = state.tracks.map((t) => newRefs.get(t.id) || t);
     state.tracks.push(...[...newRefs.values()].filter((t) => !have.has(t.id)));
@@ -274,7 +280,7 @@ async function fillPreviews() {
         if (m) upd = { previewUrl: m.preview, cover: t.cover || m.cover };
       } catch { await sleep(30000); continue; } // rate-limited or offline: wait and retry
       const cur = byId(t.id);
-      if (cur) await saveTrack({ ...cur, ...upd });
+      if (cur) await saveTrack({ ...cur, ...upd }, true);
       if (upd.previewUrl && state.tab === 'playlists') render();
       await sleep(3200);
     }
@@ -395,6 +401,7 @@ async function removeDownload(t) {
 }
 
 async function deleteTrack(t) {
+  tombstone(t.id);
   await db.del('tracks', t.id);
   await db.del('blobs', t.id);
   await db.del('blobs', 'c:' + t.id);
@@ -1011,6 +1018,9 @@ function viewPlaylists() {
   };
   return `<div class="toolbar"><button class="btn primary" data-act="newPlaylist">${I.plus}<span>New playlist</span></button>
       <button class="btn ghost" data-act="spotifyHelp">${I.upload}<span>Import from Spotify</span></button></div>
+    ${state.playlists.length && !sync.code ? `<div class="banner sp sync-promo"><span>${I.refresh}</span><div><b>Want these on your phone too?</b>
+      <small>Turn on sync once, then open your link on any device. No uploading again.</small></div>
+      <button class="btn primary sm" data-act="syncHelp">Set up</button></div>` : ''}
     <div class="list">
       ${smart.map((s) => `<div class="row" data-act="smartList" data-v="${s.id}"><div class="thumb smart">${s.icon}</div><div class="meta"><div class="t">${s.name}</div><div class="s">${plural(s.n, 'song')}</div></div></div>`).join('')}
       ${state.playlists.map((p) => `<div class="row" data-act="openPlaylist" data-id="${esc(p.id)}"><div class="thumb smart${p.spotify ? ' sp' : ''}">${I.list}</div><div class="meta"><div class="t">${esc(p.name)}</div><div class="s">${plSub(p)}</div></div></div>`).join('')}
@@ -1047,6 +1057,8 @@ function viewSettings() {
     <p>For 600,000+ free Creative Commons songs: create a free account at <a href="https://devportal.jamendo.com/" target="_blank" rel="noopener">devportal.jamendo.com</a>, make an app, and paste its <b>Client ID</b> here.</p>
     <form id="jamendoForm" class="toolbar"><label class="search"><input id="jamendoId" placeholder="Client ID" value="${esc(settings.jamendoId || '')}" autocomplete="off"></label><button class="btn primary sm">Save</button></form></section>
 
+  ${syncSection()}
+
   ${spotifySection()}
 
   <section class="card-box" id="finderBox"><h3>Song finder (optional keys)</h3>
@@ -1066,7 +1078,7 @@ function viewSettings() {
     <label class="btn ghost">${I.upload}<span>Import</span><input type="file" id="importInput" accept=".json,application/json" hidden></label></div></section>
 
   <section class="card-box"><h3>About</h3>
-    <p class="muted">Rock Scene is free, has no ads, no account and no limits. Your songs are stored only on your device. Online music comes from free, legal sources: Internet Archive, Radio Browser and Jamendo.</p></section>`;
+    <p class="muted">Rock Scene is free, has no ads, no account and no limits. Your songs are stored on your device (and online in your private sync space, if you turn sync on). Online music comes from free, legal sources: Internet Archive, Radio Browser and Jamendo.</p></section>`;
 }
 
 function spotifySection() {
@@ -1308,6 +1320,195 @@ async function openItem(id) {
   render(true);
 }
 
+/* ---------------- sync across devices ---------------- */
+// Your library (online songs, Spotify songs, playlists, favourites) is saved online under a secret sync code.
+// Open the sync link once on another phone/laptop and the same library shows up there, and stays in step.
+// Song files you added from a device and downloads stay on that device (they're too big to sync).
+const SYNC_KEY = 'rockscene:sync', TOMB_KEY = 'rockscene:deleted', DIRTY_KEY = 'rockscene:dirty';
+const sync = Object.assign({ code: '', last: 0, busy: false, error: '' }, JSON.parse(localStorage.getItem(SYNC_KEY) || '{}'));
+const saveSync = () => localStorage.setItem(SYNC_KEY, JSON.stringify({ code: sync.code, last: sync.last }));
+const syncLink = () => `${location.origin}/#sync=${sync.code}`;
+let syncTimer = 0, lastPull = 0;
+
+function markDirty() {
+  if (!sync.code) return;
+  localStorage.setItem(DIRTY_KEY, '1');
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => syncNow(), 6000);
+}
+function tombstone(id) {
+  const t = JSON.parse(localStorage.getItem(TOMB_KEY) || '{}');
+  t[id] = Date.now();
+  localStorage.setItem(TOMB_KEY, JSON.stringify(t));
+  markDirty();
+}
+
+// What gets uploaded. Songs added from this device's files are sent as their Spotify song (if matched), not the file.
+function snapshot() {
+  const tracks = [], idMap = new Map();
+  for (const t of state.tracks) {
+    if (t.source === 'local') {
+      if (!t.spotifyId) continue;
+      idMap.set(t.id, t.spotifyId);
+      tracks.push({ id: t.spotifyId, source: 'spotify', ref: true, title: t.title, artist: t.artist || '', album: t.album || '',
+        duration: t.duration || 0, cover: t.cover || '', previewUrl: t.previewUrl || '', fav: !!t.fav, addedAt: t.addedAt, mod: t.mod || 0 });
+      continue;
+    }
+    const { offline, size, hasCover, blob, ...r } = t;
+    tracks.push(r);
+  }
+  const ids = new Set(tracks.map((t) => t.id));
+  const playlists = state.playlists.map((p) => ({ ...p, trackIds: [...new Set(p.trackIds.map((id) => idMap.get(id) || id))].filter((id) => ids.has(id)) }));
+  const tomb = JSON.parse(localStorage.getItem(TOMB_KEY) || '{}');
+  const cutoff = Date.now() - 120 * 864e5;
+  for (const k in tomb) if (tomb[k] < cutoff) delete tomb[k];
+  return { app: 'rockscene', version: 2, updated: Date.now(), tracks, playlists, deleted: tomb };
+}
+
+// Bring another device's changes in. Newest change wins; nothing this device has is lost unless it was deleted elsewhere.
+async function mergeRemote(remote) {
+  const tomb = JSON.parse(localStorage.getItem(TOMB_KEY) || '{}');
+  for (const [id, ts] of Object.entries(remote.deleted || {})) tomb[id] = Math.max(tomb[id] || 0, ts);
+  localStorage.setItem(TOMB_KEY, JSON.stringify(tomb));
+  const local = new Map(state.tracks.map((t) => [t.id, t]));
+  const mine = new Set(state.tracks.filter((t) => !t.ref && t.spotifyId).map((t) => t.spotifyId));
+  const put = [], drop = [], swap = new Map();
+  let added = 0;
+  for (const rt of remote.tracks || []) {
+    if (!rt?.id || rt.id.startsWith('local:')) continue;
+    if ((tomb[rt.id] || 0) > (rt.mod || 0)) continue;
+    if (rt.ref && mine.has(rt.id)) continue; // this device already has the real song for it
+    const lt = local.get(rt.id);
+    if (!lt) { put.push({ ...rt, offline: false, hasCover: false }); added++; }
+    else if ((rt.mod || 0) > (lt.mod || 0) && !(rt.ref && !lt.ref)) put.push({ ...lt, ...rt, offline: lt.offline, size: lt.size, hasCover: lt.hasCover });
+    else if (lt.ref && !lt.previewUrl && rt.previewUrl) put.push({ ...lt, previewUrl: rt.previewUrl, cover: lt.cover || rt.cover || '' });
+    // A song found on the other device replaces this device's Spotify placeholder.
+    if (!rt.ref && rt.spotifyId && local.get(rt.spotifyId)?.ref) { drop.push(rt.spotifyId); swap.set(rt.spotifyId, rt.id); }
+  }
+  for (const t of state.tracks) if ((tomb[t.id] || 0) > (t.mod || t.addedAt || 0) && !drop.includes(t.id)) drop.push(t.id);
+  if (put.length) {
+    await db.putMany('tracks', put);
+    const byPut = new Map(put.map((t) => [t.id, t]));
+    state.tracks = state.tracks.map((t) => byPut.get(t.id) || t);
+    for (const t of put) if (!local.has(t.id)) state.tracks.push(t);
+  }
+  for (const id of drop) { await db.del('tracks', id); await db.del('blobs', id); }
+  if (drop.length) state.tracks = state.tracks.filter((t) => !drop.includes(t.id));
+
+  const lp = new Map(state.playlists.map((p) => [p.id, p]));
+  for (const rp of remote.playlists || []) {
+    if ((tomb[rp.id] || 0) > (rp.mod || 0)) continue;
+    const cur = lp.get(rp.id);
+    if (!cur || (rp.mod || 0) > (cur.mod || 0)) {
+      const keepLocal = (cur?.trackIds || []).filter((id) => id.startsWith('local:') && byId(id));
+      const trackIds = [...new Set([...rp.trackIds, ...keepLocal])].filter(byId);
+      await savePlaylist({ ...rp, trackIds }, true);
+    }
+  }
+  for (const p of [...state.playlists]) {
+    if ((tomb[p.id] || 0) > (p.mod || p.createdAt || 0)) {
+      await db.del('playlists', p.id);
+      state.playlists = state.playlists.filter((x) => x.id !== p.id);
+    } else if (p.trackIds.some((id) => swap.has(id) || drop.includes(id))) {
+      await savePlaylist({ ...p, trackIds: [...new Set(p.trackIds.map((id) => swap.get(id) || id))].filter(byId) }, true);
+    }
+  }
+  return added;
+}
+
+async function syncNow({ quiet = true } = {}) {
+  if (!sync.code || sync.busy || !navigator.onLine) return;
+  sync.busy = true;
+  clearTimeout(syncTimer);
+  try {
+    const url = `/api/sync?code=${encodeURIComponent(sync.code)}`;
+    const r = await fetch(url, { cache: 'no-store' });
+    let added = 0;
+    if (r.ok) added = await mergeRemote(await r.json());
+    else if (r.status !== 404) throw new Error((await r.json().catch(() => ({}))).error || 'Sync server error');
+    if (r.status === 404 || localStorage.getItem(DIRTY_KEY)) {
+      localStorage.removeItem(DIRTY_KEY);
+      const w = await fetch(url, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(snapshot()) });
+      if (!w.ok) { localStorage.setItem(DIRTY_KEY, '1'); throw new Error((await w.json().catch(() => ({}))).error || 'Could not save online'); }
+    }
+    sync.last = Date.now();
+    sync.error = '';
+    lastPull = Date.now();
+    saveSync();
+    if (added && !quiet) toast(`Synced · ${plural(added, 'song')} came from your other devices`);
+    if (added || !quiet) render();
+    return added;
+  } catch (e) {
+    sync.error = e.message === 'Failed to fetch' ? 'Offline — will sync when you’re back online' : e.message;
+    if (!quiet) toast('Sync failed: ' + sync.error, 5000);
+  } finally { sync.busy = false; }
+}
+
+async function startSync() {
+  const a = new Uint8Array(16);
+  crypto.getRandomValues(a);
+  sync.code = [...a].map((b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
+  saveSync();
+  localStorage.setItem(DIRTY_KEY, '1');
+  toast('Saving your library online…', 30000);
+  await syncNow({ quiet: true });
+  if (sync.error) { toast('Couldn’t turn on sync: ' + sync.error, 6000); sync.code = ''; saveSync(); }
+  else toast('Sync is on. Open your sync link on your phone.', 5000);
+  render();
+}
+
+async function joinSync(code) {
+  code = String(code || '').trim().toLowerCase().replace(/^.*#sync=/, '');
+  if (!/^[a-z0-9]{16,64}$/.test(code)) return toast('That sync code doesn’t look right');
+  const before = sync.code;
+  sync.code = code;
+  sync.error = '';
+  saveSync();
+  toast('Getting your library…', 30000);
+  // Anything already on this device is added to the shared library too.
+  if (state.tracks.length || state.playlists.length) localStorage.setItem(DIRTY_KEY, '1');
+  const r = await fetch(`/api/sync?code=${code}`, { cache: 'no-store' }).catch(() => null);
+  if (!r || r.status === 404) {
+    sync.code = before; saveSync();
+    return toast(r ? 'No library found for that link. Check it and try again.' : 'You’re offline. Connect and open the link again.', 6000);
+  }
+  await syncNow({ quiet: true });
+  if (sync.error) return toast('Sync failed: ' + sync.error, 6000);
+  toast(`Your library is here: ${plural(state.tracks.length, 'song')}, ${plural(state.playlists.length, 'playlist')}`, 5000);
+  state.tab = 'playlists';
+  state.openPlaylist = null;
+  render(true);
+}
+
+function stopSync() {
+  sync.code = '';
+  sync.last = 0;
+  saveSync();
+  localStorage.removeItem(DIRTY_KEY);
+  toast('Sync is off on this device. Your songs stay here.');
+  render();
+}
+
+function syncSection() {
+  if (!sync.code) {
+    return `<section class="card-box" id="syncBox"><h3>Your songs on every device</h3>
+      <p>Save your library online, then open your private link on your phone, laptop or tablet: the same songs and playlists show up there, no uploading again. Changes on one device appear on the others.</p>
+      <div class="row-btns"><button class="btn primary" data-act="startSync">${I.refresh}<span>Turn on sync</span></button>
+      <button class="btn ghost" data-act="joinSync">${I.download}<span>I have a sync link</span></button></div>
+      <p class="muted">Songs added from a device's files and downloads stay on that device.</p></section>`;
+  }
+  const when = sync.last ? new Date(sync.last).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'not yet';
+  return `<section class="card-box" id="syncBox"><h3>Your songs on every device</h3>
+    <p class="${sync.error ? '' : 'ok'}">${sync.error ? esc(sync.error) : `✓ Sync is on · last synced ${esc(when)}`}</p>
+    <p>Open this link on your other phones and laptops <b>once</b>. After that they stay in step on their own.</p>
+    <div class="sync-link"><code>${esc(syncLink())}</code></div>
+    <div class="row-btns"><button class="btn primary" data-act="shareSync">${I.external}<span>Send link to my phone</span></button>
+      <button class="btn ghost" data-act="copySync">${I.check}<span>Copy</span></button>
+      <button class="btn ghost" data-act="syncNow">${I.refresh}<span>Sync now</span></button></div>
+    <p class="muted">Keep this link private: anyone with it can see and change your library. To share songs with a friend, use Backup below.
+      <button class="link-btn" data-act="stopSync">Turn off sync on this device</button></p></section>`;
+}
+
 /* ---------------- export / import ---------------- */
 function exportLib() {
   const tracks = state.tracks.filter((t) => t.source !== 'local' && !t.ref).map(({ offline, size, hasCover, ...r }) => r);
@@ -1458,6 +1659,7 @@ const actions = {
   deletePlaylist: async () => {
     const p = state.playlists.find((x) => x.id === state.openPlaylist);
     if (!(await confirmBox('Delete playlist?', `“${p.name}” will be deleted. The songs stay in your library.`))) return;
+    tombstone(p.id);
     await db.del('playlists', p.id);
     state.playlists = state.playlists.filter((x) => x.id !== p.id);
     state.openPlaylist = null;
@@ -1471,6 +1673,16 @@ const actions = {
     render();
   },
   hideInstall: () => { settings.hideInstall = true; saveSettings(); render(); },
+  startSync: () => startSync(),
+  joinSync: async () => { const v = await askText('Paste your sync link', '', 'https://…/#sync=…'); if (v) joinSync(v); },
+  syncNow: () => syncNow({ quiet: false }),
+  stopSync: () => stopSync(),
+  syncHelp: async () => { state.tab = 'settings'; render(true); await updateStorageInfo(); render(); $('#syncBox')?.scrollIntoView({ block: 'start' }); },
+  copySync: async () => { try { await navigator.clipboard.writeText(syncLink()); toast('Sync link copied'); } catch { toast(syncLink(), 8000); } },
+  shareSync: async () => {
+    if (navigator.share) { try { await navigator.share({ title: 'My Rock Scene library', text: 'Open this to get my Rock Scene songs on this device', url: syncLink() }); } catch { /* cancelled */ } }
+    else { try { await navigator.clipboard.writeText(syncLink()); toast('Link copied — paste it into WhatsApp or email to yourself'); } catch { toast(syncLink(), 8000); } }
+  },
   shareApp: async () => {
     const url = location.href.split('#')[0];
     if (navigator.share) { try { await navigator.share({ title: 'Rock Scene', text: 'Free music player — no ads, no limits', url }); } catch { /* cancelled */ } }
@@ -1628,6 +1840,17 @@ async function updateStorageInfo() {
   if (!state.tracks.length && !localStorage.getItem('rockscene:seen')) state.tab = 'library';
   localStorage.setItem('rockscene:seen', '1');
   render();
+  const joining = (location.hash.match(/#sync=([a-z0-9]+)/i) || [])[1];
+  if (joining) {
+    history.replaceState(null, '', location.pathname + location.search);
+    if (joining.toLowerCase() !== sync.code) await joinSync(joining);
+    else syncNow({ quiet: false });
+  } else if (sync.code) syncNow();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && sync.code && Date.now() - lastPull > 60000) syncNow();
+    else if (document.visibilityState === 'hidden' && localStorage.getItem(DIRTY_KEY)) syncNow();
+  });
+  window.addEventListener('online', () => sync.code && syncNow());
   setTimeout(fillPreviews, 4000);
   await player.restore((t) => byId(t.id));
   renderPlayerUI();

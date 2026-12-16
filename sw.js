@@ -1,6 +1,6 @@
 // Service worker: keeps the app itself available offline.
 // Songs are stored separately in IndexedDB, so they play offline too.
-const CACHE = 'rockscene-v6';
+const CACHE = 'rockscene-v7';
 const SHELL = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
   'js/app.js', 'js/db.js', 'js/id3.js', 'js/sources.js', 'js/player.js', 'js/icons.js', 'js/spotify.js', 'js/moods.js', 'js/identify.js',
@@ -23,7 +23,7 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   const url = new URL(req.url);
-  if (req.method !== 'GET' || url.origin !== self.location.origin || req.headers.has('range')) return;
+  if (req.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/') || req.headers.has('range')) return;
   e.respondWith(
     caches.open(CACHE).then(async (cache) => {
       const cached = await cache.match(req, { ignoreSearch: true });
