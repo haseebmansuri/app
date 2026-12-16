@@ -64,6 +64,7 @@ function parseTrackCsv(text) {
   const cDur = col('track duration (ms)', 'duration (ms)', 'duration');
   const cUri = col('track uri', 'spotify uri', 'uri', 'spotify id');
   const cImg = col('album image url', 'image');
+  const cPrev = col('track preview url', 'preview url', 'preview');
   if (cTitle < 0) throw new Error('No "Track Name" column found in the CSV');
   return rows.slice(1).map((r) => {
     let dur = cDur >= 0 ? parseFloat(r[cDur]) : 0;
@@ -75,6 +76,7 @@ function parseTrackCsv(text) {
       duration: isFinite(dur) ? dur : 0,
       uri: cUri >= 0 ? (r[cUri] || '').trim() : '',
       cover: cImg >= 0 && /^https:/.test(r[cImg] || '') ? r[cImg].trim() : '',
+      previewUrl: cPrev >= 0 && /^https:/.test(r[cPrev] || '') ? r[cPrev].trim() : '',
     };
   }).filter((t) => t.title);
 }

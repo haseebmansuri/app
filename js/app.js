@@ -224,11 +224,14 @@ async function importSpotify(files) {
         linked.set(rid, id);
       } else {
         id = rid;
-        const existing = byId(rid) || newRefs.get(rid);
+        const existing = newRefs.get(rid) || byId(rid);
         if (!existing) {
           newRefs.set(rid, { id: rid, source: 'spotify', ref: true, title: s.title, artist: s.artist || '', album: s.album || '',
-            duration: s.duration || 0, cover: s.cover || '', fav: liked, addedAt: now - total });
-        } else if (liked && !existing.fav) existing.fav = true;
+            duration: s.duration || 0, cover: s.cover || '', previewUrl: s.previewUrl || '', fav: liked, addedAt: now - total });
+        } else if ((liked && !existing.fav) || (s.previewUrl && !existing.previewUrl) || (s.cover && !existing.cover)) {
+          // Re-import: fill in what the earlier import didn't have (previews, covers, liked).
+          newRefs.set(rid, { ...existing, fav: existing.fav || liked, previewUrl: existing.previewUrl || s.previewUrl || '', cover: existing.cover || s.cover || '' });
+        }
       }
       if (!ids.includes(id)) ids.push(id);
     }
@@ -238,14 +241,48 @@ async function importSpotify(files) {
   }
   if (newRefs.size) {
     await db.putMany('tracks', [...newRefs.values()]);
-    state.tracks.push(...newRefs.values());
+    const have = new Set(state.tracks.map((t) => t.id));
+    state.tracks = state.tracks.map((t) => newRefs.get(t.id) || t);
+    state.tracks.push(...[...newRefs.values()].filter((t) => !have.has(t.id)));
   }
-  toast(`Imported ${plural(lists.length, 'playlist')} with ${total} songs${found ? ` · ${found} already playable` : ''}`, 5000);
+  const imported = new Set(lists.flatMap((l) => l.tracks.map(refId)));
+  const pv = state.tracks.filter((t) => t.ref && t.previewUrl && imported.has(t.id)).length;
+  toast(`Imported ${plural(lists.length, 'playlist')} with ${total} songs${found ? ` · ${found} full songs on this phone` : ''}${pv ? ` · ${pv} play as previews` : ''}`, 6000);
+  fillPreviews();
   state.tab = 'playlists';
   state.openPlaylist = lists.length === 1 ? state.playlists.find((p) => p.spotify && p.name === lists[0].name)?.id : null;
   render();
   window.scrollTo(0, 0);
 }
+
+// Songs without a Spotify preview get one (plus a cover) from iTunes, slowly in the background (iTunes allows ~20 lookups a minute).
+// Progress is saved per song, so it picks up again next time the app opens.
+let filling = false;
+async function fillPreviews() {
+  if (filling || !navigator.onLine) return;
+  filling = true;
+  try {
+    for (;;) {
+      const t = state.tracks.find((x) => x.ref && !x.previewUrl && !x.pvTried);
+      if (!t) break;
+      let upd = { pvTried: true };
+      try {
+        const res = await finder.itunesSearch(`${norm(t.title)} ${norm(firstArtist(t.artist))}`.trim(), guessCountry());
+        const want = norm(t.title), who = norm(firstArtist(t.artist));
+        const m = res.find((r) => r.preview && (norm(r.title).includes(want) || want.includes(norm(r.title))) && (!who || norm(r.artist).includes(who) || who.includes(norm(firstArtist(r.artist)))))
+          || res.find((r) => r.preview && norm(r.title) === want);
+        if (m) upd = { previewUrl: m.preview, cover: t.cover || m.cover };
+      } catch { await sleep(30000); continue; } // rate-limited or offline: wait and retry
+      const cur = byId(t.id);
+      if (cur) await saveTrack({ ...cur, ...upd });
+      if (upd.previewUrl && state.tab === 'playlists') render();
+      await sleep(3200);
+    }
+  } finally { filling = false; }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// What actually plays for a row: the real song, or its 30-second preview for songs you don't have yet.
+const playableOf = (t) => { const x = libVersion(t); return x.live ? null : x.ref ? (x.previewUrl ? previewOf(x) : null) : (x.preview && !x.url ? null : x); };
 
 function findOnline(t) {
   const d = state.disc;
@@ -459,10 +496,10 @@ const RING = '<svg class="ring" viewBox="0 0 36 36" aria-hidden="true"><circle c
 
 function trackRow(t, listId, i) {
   const lt = libVersion(t);
-  const playing = player.current?.id === t.id;
+  const playing = player.current?.id === t.id || player.current?.id === 'pv:' + t.id;
   const dl = state.downloads.get(t.id);
   const sub = lt.ref
-    ? [t.artist, lt.previewUrl ? 'preview only' : 'not on device'].filter(Boolean).join(' · ')
+    ? [t.artist, lt.previewUrl ? '30s preview' : 'not on device'].filter(Boolean).join(' · ')
     : [t.artist, t.duration ? fmt(t.duration) : ''].filter(Boolean).join(' · ');
   const tag = lt.ref ? `<span class="sp-tag">${lt.source === 'spotify' ? 'Spotify' : 'Saved'}</span>` : t.preview ? '<span class="sp-tag pv">30s preview</span>' : '';
   const saved = t.preview && byId('fd:' + matchKey(t.title, t.artist));
@@ -471,7 +508,7 @@ function trackRow(t, listId, i) {
     : DL_LISTS.has(listId) && canDownload(lt) && !lt.offline
     ? `<button class="icon-btn dl-btn${dl !== undefined ? ' busy' : ''}" data-act="dl" data-list="${listId}" data-i="${i}" data-dl="${esc(t.id)}" style="--p:${Math.round((dl || 0) * 100)}" aria-label="Download for offline">${dl !== undefined ? RING : I.download}</button>`
     : `<span class="pct" data-dl="${esc(t.id)}">${dl !== undefined ? Math.round(dl * 100) + '%' : ''}</span>`;
-  return `<div class="row${playing ? ' playing' : ''}${lt.ref ? ' ref' : ''}" data-act="play" data-list="${listId}" data-i="${i}" style="--i:${Math.min(i, 14)}">
+  return `<div class="row${playing ? ' playing' : ''}${lt.ref && !lt.previewUrl ? ' ref' : ''}" data-act="play" data-list="${listId}" data-i="${i}" style="--i:${Math.min(i, 14)}">
     ${thumb(t)}
     <div class="meta"><div class="t">${playing ? `<span class="eq${player.playing ? ' on' : ''}"><i></i><i></i><i></i></span>` : ''}${esc(t.title)}</div>
       <div class="s">${tag}${lt.offline ? `<span class="badge" title="Downloaded">${I.check}</span>` : ''}${lt.fav && !lt.ref ? `<span class="badge fav">${I.heartFill}</span>` : ''}${esc(sub)}</div></div>
@@ -570,7 +607,7 @@ function filteredLibrary() {
   const { filter, sort, query } = state.lib;
   let ts = state.tracks.filter((t) =>
     filter === 'spotify' ? t.ref
-      : t.ref ? filter === 'all' && t.source === 'found' // songs you added from search show in "All"
+      : t.ref ? (filter === 'all' && t.source === 'found') || (filter === 'fav' && t.fav && t.previewUrl) // songs added from search show in "All"; liked Spotify songs in Favorites
       : filter === 'all' ? true : filter === 'offline' ? t.offline : filter === 'fav' ? t.fav : filter === 'radio' ? t.live : !t.offline && !t.live
   );
   if (query) {
@@ -944,11 +981,13 @@ function viewPlaylists() {
     const p = state.playlists.find((x) => x.id === state.openPlaylist);
     if (!p) { state.openPlaylist = null; return viewPlaylists(); }
     const ts = p.trackIds.map(byId).filter(Boolean);
-    const playable = ts.filter((t) => !t.ref).length;
-    const missing = ts.length - playable;
+    const full = ts.filter((t) => !t.ref).length;
+    const pvs = ts.filter((t) => t.ref && t.previewUrl).length;
+    const playable = full + pvs;
+    const missing = ts.length - full;
     const spInfo = missing
-      ? `<div class="banner sp"><span>${I.folder}</span><div><b>${playable} of ${ts.length} songs ready to play</b>
-          <small>Grey songs come from Spotify. Add the song files from your phone and they're matched automatically. Or tap a grey song → “Find a free version”.</small></div></div>
+      ? `<div class="banner sp"><span>${I.folder}</span><div><b>${full} full songs · ${pvs} play as 30-second previews${ts.length - playable ? ` · ${ts.length - playable} not found yet` : ''}</b>
+          <small>Spotify only lets other apps play 30-second previews. For full songs, add the files from your phone (they're matched automatically), or tap a song’s ⋮ → “Find a free full version”.</small></div></div>
          <div class="actions"><button class="btn primary round-sm" data-act="addFiles">${I.plus}<span>Add my song files</span></button></div>` : '';
     return `<button class="back" data-act="closePlaylist">${I.back}<span>All playlists</span></button>
       <div class="album-head"><div class="album-art pl-art">${I.list}</div>
@@ -962,12 +1001,13 @@ function viewPlaylists() {
       ${trackList(ts, 'pl', `<div class="empty"><p>Empty playlist. Use the ⋮ menu on any song to add it here.</p></div>`)}`;
   }
   const smart = [
-    { id: 'fav', name: 'Favorites', icon: I.heartFill, n: state.tracks.filter((t) => t.fav && !t.ref).length },
+    { id: 'fav', name: 'Favorites', icon: I.heartFill, n: state.tracks.filter((t) => t.fav && (!t.ref || t.previewUrl)).length },
     { id: 'offline', name: 'Downloaded', icon: I.download, n: state.tracks.filter((t) => t.offline).length },
   ];
   const plSub = (p) => {
-    const ready = p.trackIds.filter((id) => { const t = byId(id); return t && !t.ref; }).length;
-    return p.spotify ? `Spotify · ${ready} of ${p.trackIds.length} ready` : plural(p.trackIds.length, 'song');
+    const ts = p.trackIds.map(byId).filter(Boolean);
+    const full = ts.filter((t) => !t.ref).length, pv = ts.filter((t) => t.ref && t.previewUrl).length;
+    return p.spotify ? `Spotify · ${plural(ts.length, 'song')} · ${full ? `${full} full · ` : ''}${pv} previews` : plural(p.trackIds.length, 'song');
   };
   return `<div class="toolbar"><button class="btn primary" data-act="newPlaylist">${I.plus}<span>New playlist</span></button>
       <button class="btn ghost" data-act="spotifyHelp">${I.upload}<span>Import from Spotify</span></button></div>
@@ -1333,20 +1373,18 @@ const actions = {
     const t = list[i];
     if (!t) return;
     if (player.current?.id === t.id) return player.toggle();
-    if (libVersion(t).ref) {
-      const r = libVersion(t);
-      return r.previewUrl ? player.playList([previewOf(r)], 0) : refMenu(r, el.dataset.list);
-    }
+    if (libVersion(t).ref && !libVersion(t).previewUrl) return refMenu(libVersion(t), el.dataset.list);
+    if (player.current?.id === 'pv:' + t.id) return player.toggle();
     if (t.preview && !t.url) return previewMenu(t);
     buzz(6);
     // Radio: play just the station. Songs: play the whole list from here (skipping Spotify placeholders).
     if (t.live) return player.playList([libVersion(t)], 0);
-    const playable = list.map(libVersion).filter((x) => !x.ref && !x.live && (!x.preview || x.url));
+    const playable = list.map(playableOf).filter(Boolean);
     player.playList(playable, Math.max(0, playable.findIndex((x) => x.id === t.id)));
   },
   menu: (el) => { const t = listFromEl(el)[+el.dataset.i]; if (t) trackMenu(t, el.dataset.list); },
   playAll: (el) => {
-    const l = listFromEl(el).map(libVersion).filter((t) => !t.live && !t.ref);
+    const l = listFromEl(el).map(playableOf).filter(Boolean);
     if (!l.length) return toast('No playable songs here yet');
     if (player.shuffle) player.toggleShuffle();
     player.playList(l, 0);
@@ -1372,10 +1410,10 @@ const actions = {
     $('#spotifyBox')?.scrollIntoView({ block: 'start' });
   },
   shuffleAll: (el) => {
-    const l = listFromEl(el).map(libVersion).filter((t) => !t.live && !t.ref);
-    if (!l.length) return;
+    const l = listFromEl(el).map(playableOf).filter(Boolean);
+    if (!l.length) return toast('No playable songs here yet');
     if (!player.shuffle) player.shuffle = true;
-    player.playList(l.map(libVersion), Math.floor(Math.random() * l.length));
+    player.playList(l, Math.floor(Math.random() * l.length));
   },
   saveList: async (el) => { const l = listFromEl(el); for (const t of l) await addToLibrary(t, true); toast(`Saved ${plural(l.length, 'song')} to library`); render(); },
   downloadList: (el) => downloadAll(listFromEl(el)),
@@ -1590,6 +1628,7 @@ async function updateStorageInfo() {
   if (!state.tracks.length && !localStorage.getItem('rockscene:seen')) state.tab = 'library';
   localStorage.setItem('rockscene:seen', '1');
   render();
+  setTimeout(fillPreviews, 4000);
   await player.restore((t) => byId(t.id));
   renderPlayerUI();
   await updateStorageInfo();
