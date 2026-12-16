@@ -32,7 +32,7 @@ const state = {
   playlists: [],
   covers: new Map(), // track id -> object URL of stored cover
   lib: { filter: 'all', sort: 'recent', query: '' },
-  disc: { source: 'archive', query: '', results: null, loading: false, error: null, item: null, token: 0 },
+  disc: { source: 'all', query: '', results: null, loading: false, error: null, item: null, token: 0 },
   openPlaylist: null,
   downloads: new Map(), // track id -> progress 0..1
   mood: { id: null, lang: settings.moodLang || '', source: 'archive', results: null, loading: false, error: null, token: 0 },
@@ -261,11 +261,14 @@ let pendingLink = null;
 function refMenu(t, listId) {
   const pl = listId === 'pl' && state.openPlaylist;
   menu(t.title, [
+    t.previewUrl && { label: 'Play 30-second preview', icon: 'play', fn: () => player.playList([previewOf(t)], 0) },
+    { label: 'Find a free full version online', icon: 'search', fn: () => findOnline(t) },
     { label: 'I have this song — pick the file', icon: 'folder', fn: () => { pendingLink = t; $('#linkInput').click(); } },
-    { label: 'Find a free version online', icon: 'search', fn: () => findOnline(t) },
+    { label: 'Add to playlist', icon: 'list', fn: () => pickPlaylist(t) },
+    { label: 'Play the full song on YouTube', icon: 'external', fn: () => window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(`${t.title} ${t.artist}`)}`, '_blank', 'noopener') },
     pl && { label: 'Remove from this playlist', icon: 'x', fn: () => removeFromPlaylist(pl, t.id) },
     { label: 'Remove this song', icon: 'trash', danger: true, fn: () => deleteTrack(t) },
-  ], `${t.artist ? t.artist + ' · ' : ''}from Spotify, not on this device yet`);
+  ], `${t.artist ? t.artist + ' · ' : ''}${t.source === 'spotify' ? 'from Spotify, ' : ''}not on this device yet`);
 }
 
 async function addToLibrary(t, quiet) {
@@ -451,7 +454,7 @@ function thumb(t, cls = 'thumb') {
 }
 
 const canDownload = (t) => !t.live && !t.preview && !t.ref && t.source !== 'local';
-const DL_LISTS = new Set(['item', 'disc', 'mood']); // lists that show a one-tap download button
+const DL_LISTS = new Set(['item', 'disc', 'mood', 'allfree']); // lists that show a one-tap download button
 const RING = '<svg class="ring" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="14"/><circle class="fg" cx="18" cy="18" r="14" pathLength="100"/></svg>';
 
 function trackRow(t, listId, i) {
@@ -459,10 +462,13 @@ function trackRow(t, listId, i) {
   const playing = player.current?.id === t.id;
   const dl = state.downloads.get(t.id);
   const sub = lt.ref
-    ? [t.artist, 'not on device'].filter(Boolean).join(' · ')
+    ? [t.artist, lt.previewUrl ? 'preview only' : 'not on device'].filter(Boolean).join(' · ')
     : [t.artist, t.duration ? fmt(t.duration) : ''].filter(Boolean).join(' · ');
   const tag = lt.ref ? `<span class="sp-tag">${lt.source === 'spotify' ? 'Spotify' : 'Saved'}</span>` : t.preview ? '<span class="sp-tag pv">30s preview</span>' : '';
-  const dlBtn = DL_LISTS.has(listId) && canDownload(lt) && !lt.offline
+  const saved = t.preview && byId('fd:' + matchKey(t.title, t.artist));
+  const dlBtn = t.preview
+    ? `<button class="icon-btn add-btn${saved ? ' on' : ''}" data-act="quickAdd" data-list="${listId}" data-i="${i}" aria-label="${saved ? 'In your library' : 'Add to library'}">${saved ? I.check : I.plus}</button>`
+    : DL_LISTS.has(listId) && canDownload(lt) && !lt.offline
     ? `<button class="icon-btn dl-btn${dl !== undefined ? ' busy' : ''}" data-act="dl" data-list="${listId}" data-i="${i}" data-dl="${esc(t.id)}" style="--p:${Math.round((dl || 0) * 100)}" aria-label="Download for offline">${dl !== undefined ? RING : I.download}</button>`
     : `<span class="pct" data-dl="${esc(t.id)}">${dl !== undefined ? Math.round(dl * 100) + '%' : ''}</span>`;
   return `<div class="row${playing ? ' playing' : ''}${lt.ref ? ' ref' : ''}" data-act="play" data-list="${listId}" data-i="${i}" style="--i:${Math.min(i, 14)}">
@@ -564,7 +570,7 @@ function filteredLibrary() {
   const { filter, sort, query } = state.lib;
   let ts = state.tracks.filter((t) =>
     filter === 'spotify' ? t.ref
-      : t.ref ? false
+      : t.ref ? filter === 'all' && t.source === 'found' // songs you added from search show in "All"
       : filter === 'all' ? true : filter === 'offline' ? t.offline : filter === 'fav' ? t.fav : filter === 'radio' ? t.live : !t.offline && !t.live
   );
   if (query) {
@@ -579,6 +585,13 @@ function filteredLibrary() {
   return ts.sort(cmp);
 }
 
+function noMatch() {
+  const q = state.lib.query.trim();
+  return q
+    ? `<div class="empty"><p>“${esc(q)}” isn’t in your library yet.</p><button class="btn primary" data-act="webSearch" data-v="${esc(q)}">${I.search}<span>Search the internet</span></button></div>`
+    : '<div class="empty"><p>Nothing here yet.</p></div>';
+}
+
 function viewLibrary() {
   const ts = filteredLibrary();
   const chips = [['all', 'All'], ['offline', 'Downloaded'], ['fav', 'Favorites'], ['stream', 'Online'], ['radio', 'Radio']];
@@ -586,13 +599,13 @@ function viewLibrary() {
   const install = deferredInstall && !settings.hideInstall
     ? `<div class="banner"><span>${I.download}</span><div><b>Install Rock Scene</b><small>Add it to your home screen like a normal app.</small></div><button class="btn primary sm" data-act="install">Install</button><button class="icon-btn" data-act="hideInstall" aria-label="Dismiss">${I.x}</button></div>` : '';
   const empty = state.tracks.length
-    ? `<div class="empty"><p>Nothing matches.</p></div>`
+    ? noMatch()
     : `<div class="empty big">${I.music}<h2>Your library is empty</h2><p>Add songs from your phone, or find free music and radio in Discover.</p>
        <div class="row-btns center"><button class="btn primary" data-act="addFiles">${I.plus} Add songs</button><button class="btn ghost" data-act="tab" data-tab="discover">${I.search} Discover</button></div></div>`;
   return `${install}
     <div class="toolbar">
       <label class="search">${I.search}<input id="libSearch" type="search" placeholder="Search your library" value="${esc(state.lib.query)}" autocomplete="off"></label>
-      <button class="btn primary sm" data-act="addFiles" aria-label="Add songs">${I.plus}<span>Add</span></button>
+      <button class="btn primary sm" data-act="addMenu" aria-label="Add songs">${I.plus}<span>Add</span></button>
     </div>
     <div class="chips">${chips.map(([k, l]) => `<button class="chip${state.lib.filter === k ? ' on' : ''}" data-act="libFilter" data-v="${k}">${l}</button>`).join('')}
       <button class="chip ghost" data-act="libSort">${I.list}${{ recent: 'Recent', title: 'A–Z', artist: 'Artist' }[state.lib.sort]}</button></div>
@@ -601,6 +614,7 @@ function viewLibrary() {
 }
 
 const QUICK = {
+  all: ['arijit singh', 'ap dhillon', 'shreya ghoshal', 'kesariya', 'imagine dragons', 'lofi', 'old hindi songs', 'punjabi', 'rock', 'taylor swift'],
   archive: ['rock', 'lofi', 'jazz', 'classical', 'piano', 'hindustani', 'bollywood', 'ambient', 'blues', 'electronic'],
   radio: ['rock', 'bollywood', 'hindi', 'lofi', 'pop', 'jazz', 'classical', 'tamil', 'punjabi', 'news'],
   jamendo: ['rock', 'lofi', 'chill', 'pop', 'acoustic', 'electronic', 'piano', 'hip hop', 'indian', 'cinematic'],
@@ -617,8 +631,9 @@ function viewDiscover() {
   const d = state.disc;
   if (d.item) return viewArchiveItem(d.item);
   if (state.mood.id) return viewMood();
-  const segs = [['archive', 'Free music', I.music], ['radio', 'Live radio', I.radio], ['jamendo', 'Jamendo', I.cloud]];
+  const segs = [['all', 'All', I.search], ['archive', 'Free', I.music], ['radio', 'Radio', I.radio], ['jamendo', 'Jamendo', I.cloud]];
   const hint = {
+    all: 'Searches everything at once: every song in the music catalog (30-second previews), free full songs you can download, and live radio.',
     archive: 'Millions of free & legal tracks from the Internet Archive: public domain, Creative Commons, netlabels and live concerts. Stream or download.',
     radio: 'Thousands of live radio stations worldwide, many playing the latest hits. Stream only.',
     jamendo: 'Creative Commons songs from independent artists. Stream or download. Needs a free key (Settings).',
@@ -627,8 +642,8 @@ function viewDiscover() {
   const home = `<section class="hero"><p class="eyebrow">${greeting()}</p><h2>What’s the mood?</h2></section>
     <div class="mood-grid">${MOODS.map((m, k) => `<button class="mood-card" data-act="openMood" data-v="${m.id}" style="--c1:${m.colors[0]};--c2:${m.colors[1]};--i:${k}"><span class="mood-emoji">${m.emoji}</span><b>${m.label}</b><small>${m.sub}</small></button>`).join('')}</div>
     <button class="promo" data-act="tab" data-tab="identify"><span class="promo-ic">${I.mic}</span><div><b>Song stuck in your head?</b><small>Hum it, say the words, or let Rock Scene listen.</small></div>${I.back.replace('<svg', '<svg style="transform:scaleX(-1)"')}</button>`;
-  return `<div class="seg">${segs.map(([k, l, ic]) => `<button class="${d.source === k ? 'on' : ''}" data-act="discSource" data-v="${k}">${ic}<span>${l}</span></button>`).join('')}</div>
-    <form class="toolbar" id="discForm"><label class="search">${I.search}<input id="discSearch" type="search" enterkeyhint="search" placeholder="${d.source === 'radio' ? 'Station name or genre' : 'Song, artist or genre'}" value="${esc(d.query)}" autocomplete="off"></label>${searching ? `<button type="button" class="icon-btn" data-act="clearSearch" aria-label="Back to moods">${I.x}</button>` : ''}<button class="btn primary sm">Go</button></form>
+  return `<div class="seg seg4">${segs.map(([k, l, ic]) => `<button class="${d.source === k ? 'on' : ''}" data-act="discSource" data-v="${k}">${ic}<span>${l}</span></button>`).join('')}</div>
+    <form class="toolbar" id="discForm"><label class="search">${I.search}<input id="discSearch" type="search" enterkeyhint="search" placeholder="${d.source === 'radio' ? 'Station name or genre' : d.source === 'all' ? 'Search any song, artist or station' : 'Song, artist or genre'}" value="${esc(d.query)}" autocomplete="off"></label>${searching ? `<button type="button" class="icon-btn" data-act="clearSearch" aria-label="Back to moods">${I.x}</button>` : ''}<button class="btn primary sm">Go</button></form>
     <div class="chips">${QUICK[d.source].map((q) => `<button class="chip${d.query === q ? ' on' : ''}" data-act="quick" data-v="${esc(q)}">${esc(q)}</button>`).join('')}</div>
     ${searching ? `<p class="hint">${hint}</p><div id="discResults">${discResults()}</div>` : home}`;
 }
@@ -678,6 +693,7 @@ async function runMood(fresh = false) {
 
 function discResults() {
   const d = state.disc;
+  if (d.source === 'all' && d.results && !Array.isArray(d.results)) return allResults(d.results);
   if (d.loading) return d.source === 'archive' ? `<div class="grid">${'<div class="card skel"><div class="card-art"></div><div class="card-t"></div></div>'.repeat(6)}</div>` : skeleton(8);
   if (d.error) {
     const needKey = d.source === 'jamendo' && !settings.jamendoId;
@@ -777,18 +793,49 @@ function previewMenu(t) {
     t.url && { label: 'Play 30-second preview', icon: 'play', fn: () => player.playList([t], 0) },
     { label: 'Find a free version to download', icon: 'search', fn: () => findOnline(t) },
     { label: 'Search live radio for this artist', icon: 'radio', fn: () => { state.tab = 'discover'; state.mood.id = null; state.disc.source = 'radio'; runSearch(firstArtist(t.artist) || t.title); } },
-    { label: 'Save to my list (add the file later)', icon: 'plus', fn: () => saveFound(t) },
-    { label: 'Search on YouTube', icon: 'external', fn: () => window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(`${t.title} ${t.artist}`)}`, '_blank', 'noopener') },
+    { label: 'Add to my library', icon: 'plus', fn: () => saveFound(t) },
+    { label: 'Add to playlist', icon: 'list', fn: async () => pickPlaylist(await saveFound(t, true)) },
+    { label: 'Play the full song on YouTube', icon: 'external', fn: () => window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(`${t.title} ${t.artist}`)}`, '_blank', 'noopener') },
     t.link && { label: 'Open song page', icon: 'external', fn: () => window.open(t.link, '_blank', 'noopener') },
   ], t.artist);
 }
 
-async function saveFound(t) {
+// Any song from the catalog can be added. It's kept as a "to find" song (plays its 30-second preview)
+// until you add its file or download a free version, which then replaces it everywhere.
+async function saveFound(t, quiet = false) {
   const id = 'fd:' + matchKey(t.title, t.artist);
-  if (byId(id)) return toast('Already in your list');
-  const ref = { id, source: 'found', ref: true, title: t.title, artist: t.artist, album: t.album, cover: t.cover, duration: 0, addedAt: Date.now() };
-  await saveTrack(ref);
-  toast('Saved to Library → “To find”. Add the song file later and it matches automatically.', 4000);
+  if (byId(id)) { if (!quiet) toast('Already in your library'); return byId(id); }
+  const ref = { id, source: 'found', ref: true, title: t.title, artist: t.artist, album: t.album, cover: t.cover, previewUrl: t.url || '', duration: 0, addedAt: Date.now() };
+  const saved = await saveTrack(ref);
+  if (!quiet) toast(`Added “${t.title}” to your library`);
+  render();
+  return saved;
+}
+
+const previewOf = (ref) => ({ ...ref, id: 'pv:' + ref.id, ref: false, preview: true, source: 'preview', url: ref.previewUrl, duration: 30 });
+
+async function addLink() {
+  const url = await askText('Add a song from a link', '', 'https://…/song.mp3');
+  if (!url) return;
+  if (!/^https?:\/\//i.test(url)) return toast('That doesn’t look like a web link');
+  if (/youtube\.com|youtu\.be|spotify\.com|music\.apple|jiosaavn|gaana/i.test(url)) {
+    return toast('Links from YouTube, Spotify and other apps can’t be played here. Search the song name instead.', 4500);
+  }
+  const name = decodeURIComponent(url.split(/[?#]/)[0].split('/').pop() || 'Song');
+  const { title, artist } = parseFilename(name);
+  const t = { id: 'url:' + matchKey(url, ''), source: 'link', url, title: title || 'Song from link', artist: artist || new URL(url).hostname, album: '', duration: 0, offline: false, addedAt: Date.now() };
+  await saveTrack(t);
+  toast('Added. Checking it plays…');
+  render();
+  player.playList([t], 0);
+}
+
+function addMenu() {
+  menu('Add songs', [
+    { label: 'Songs from this phone', icon: 'folder', fn: () => $('#fileInput').click() },
+    { label: 'Search any song on the internet', icon: 'search', fn: () => { state.tab = 'discover'; state.mood.id = null; state.disc.source = 'all'; render(true); setTimeout(() => $('#discSearch')?.focus(), 350); } },
+    { label: 'Paste a link to a song file', icon: 'external', fn: () => addLink() },
+  ]);
 }
 
 function pushHistory(x) {
@@ -1126,6 +1173,10 @@ async function runSearch(q) {
   d.error = null;
   d.results = null;
   const tok = ++d.token;
+  if (d.source === 'all') {
+    if (!d.query) { d.loading = false; render(); return; }
+    return searchAll(d.query, tok);
+  }
   render();
   try {
     let res;
@@ -1140,6 +1191,58 @@ async function runSearch(q) {
   }
   d.loading = false;
   if (state.tab === 'discover' && !state.mood.id) render(true);
+}
+
+// "All": ask every source at once and fill in each section as soon as it answers.
+function searchAll(q, tok) {
+  const d = state.disc;
+  const ql = q.toLowerCase();
+  const all = { q, songs: null, free: null, radio: null, lib: state.tracks.filter((t) => !t.ref && `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(ql)).slice(0, 5) };
+  d.results = all;
+  d.loading = false;
+  render(true);
+  const update = () => {
+    if (tok !== d.token || state.tab !== 'discover' || state.mood.id || d.item) return;
+    const el = $('#discResults');
+    if (el) el.innerHTML = discResults();
+  };
+  const settle = (p, key, n) => p.then((r) => (all[key] = r.slice(0, n))).catch(() => (all[key] = [])).finally(update);
+  settle(finder.itunesSearch(q, guessCountry()).then((r) => (r.length ? r : finder.itunesSearch(q))).then((r) => r.map(foundTrack)), 'songs', 10);
+  settle(freeSongs(q), 'free', 15);
+  settle(sources.radioSearch(q), 'radio', 6);
+}
+
+// Full songs that are free to stream and download: matching tracks inside the best Internet Archive results (+ Jamendo).
+async function freeSongs(q) {
+  const words = norm(q).split(' ').filter((w) => w.length > 1);
+  const hit = (s) => words.some((w) => norm(s).includes(w));
+  const [items, jm] = await Promise.all([
+    sources.archiveSearch(q, 1, { rows: 6 }).catch(() => []),
+    settings.jamendoId ? sources.jamendoSearch(q, settings.jamendoId, { limit: '6' }).catch(() => []) : [],
+  ]);
+  const full = await Promise.allSettled(items.slice(0, 4).map((i) => sources.archiveItem(i.id)));
+  const out = [];
+  for (const r of full) {
+    if (r.status !== 'fulfilled') continue;
+    const it = r.value;
+    const ts = it.tracks.filter((t) => hit(t.title) || hit(t.artist));
+    out.push(...(ts.length ? ts : hit(`${it.title} ${it.creator}`) ? it.tracks : []).slice(0, 5));
+  }
+  return [...out, ...jm];
+}
+
+function allResults(all) {
+  const sec = (title, sub, body) => `<h3 class="section-h"><span>${title}${sub ? `<small>${sub}</small>` : ''}</span></h3>${body}`;
+  const wait = skeleton(3);
+  let html = '';
+  if (all.lib.length) html += sec('In your library', '', trackList(all.lib, 'alllib'));
+  html += sec('Songs', 'Every song · 30-second previews · tap ⋮ for the full song',
+    all.songs === null ? wait : all.songs.length ? trackList(all.songs, 'allsongs') : '<p class="hint">No songs match.</p>');
+  html += sec('Free full songs', 'Play the whole song or download it',
+    all.free === null ? wait : all.free.length ? trackList(all.free, 'allfree') : '<p class="hint">No free full version found. Try the artist name, or the Moods.</p>');
+  html += sec('Live radio', 'Stations matching your search',
+    all.radio === null ? wait : all.radio.length ? trackList(all.radio, 'allradio') : '<p class="hint">No stations match.</p>');
+  return html;
 }
 
 function guessCountry() {
@@ -1230,7 +1333,10 @@ const actions = {
     const t = list[i];
     if (!t) return;
     if (player.current?.id === t.id) return player.toggle();
-    if (libVersion(t).ref) return refMenu(libVersion(t), el.dataset.list);
+    if (libVersion(t).ref) {
+      const r = libVersion(t);
+      return r.previewUrl ? player.playList([previewOf(r)], 0) : refMenu(r, el.dataset.list);
+    }
     if (t.preview && !t.url) return previewMenu(t);
     buzz(6);
     // Radio: play just the station. Songs: play the whole list from here (skipping Spotify placeholders).
@@ -1274,6 +1380,16 @@ const actions = {
   saveList: async (el) => { const l = listFromEl(el); for (const t of l) await addToLibrary(t, true); toast(`Saved ${plural(l.length, 'song')} to library`); render(); },
   downloadList: (el) => downloadAll(listFromEl(el)),
   addFiles: () => $('#fileInput').click(),
+  addMenu: () => addMenu(),
+  quickAdd: async (el) => {
+    const t = listFromEl(el)[+el.dataset.i];
+    if (!t) return;
+    const id = 'fd:' + matchKey(t.title, t.artist);
+    if (byId(id)) return trackMenu(byId(id), el.dataset.list);
+    buzz(8);
+    await saveFound(t);
+  },
+  webSearch: (el) => { state.tab = 'discover'; state.mood.id = null; state.disc.item = null; state.disc.source = 'all'; runSearch(el.dataset.v); window.scrollTo(0, 0); },
   libFilter: (el) => { state.lib.filter = el.dataset.v; render(); },
   libSort: () => menu('Sort by', [
     { label: 'Recently added', fn: () => { state.lib.sort = 'recent'; render(); } },
@@ -1283,8 +1399,9 @@ const actions = {
   discSource: (el) => {
     const d = state.disc;
     if (d.source === el.dataset.v) return;
-    d.source = el.dataset.v; d.results = null; d.error = null; d.item = null; d.query = '';
-    if (d.source === 'radio' || (d.source === 'jamendo' && settings.jamendoId)) runSearch('');
+    d.source = el.dataset.v; d.results = null; d.error = null; d.item = null;
+    if (d.query) runSearch(d.query); // keep what you typed and search it in the new place
+    else if (d.source === 'radio' || (d.source === 'jamendo' && settings.jamendoId)) runSearch('');
     else render();
   },
   quick: (el) => runSearch(el.dataset.v),
@@ -1358,7 +1475,7 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'libSearch') {
     state.lib.query = e.target.value;
     const ts = filteredLibrary();
-    $('#libList').innerHTML = trackList(ts, 'lib', '<div class="empty"><p>Nothing matches.</p></div>');
+    $('#libList').innerHTML = trackList(ts, 'lib', noMatch());
   }
 });
 

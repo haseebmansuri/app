@@ -421,6 +421,13 @@ body::before { /* slow-moving glow behind everything */
 .promo-ic { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; color: #1b0f0a; background: linear-gradient(135deg, var(--accent), var(--accent2)); flex: none; }
 .section-h { display: flex; align-items: center; justify-content: space-between; margin: 20px 2px 6px; font-size: 17px; }
 .link-btn { color: var(--accent2); font-size: 13px; font-weight: 600; }
+.seg.seg4 { grid-template-columns: repeat(4, 1fr); }
+.seg.seg4 button { font-size: 13px; gap: 5px; }
+.section-h small { display: block; font-size: 12px; font-weight: 500; color: var(--muted); margin-top: 1px; }
+.add-btn { color: var(--accent); }
+.add-btn.on { color: var(--ok); }
+.add-btn:not(.on) svg { animation: none; }
+.add-btn.on svg { animation: pop .4s var(--spring); }
 .sp-tag.pv { background: rgba(255, 179, 107, .15); color: var(--accent2); }
 
 /* find a song */
