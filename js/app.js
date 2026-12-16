@@ -645,7 +645,8 @@ function viewLibrary() {
   const empty = state.tracks.length
     ? noMatch()
     : `<div class="empty big">${I.music}<h2>Your library is empty</h2><p>Add songs from your phone, or find free music and radio in Discover.</p>
-       <div class="row-btns center"><button class="btn primary" data-act="addFiles">${I.plus} Add songs</button><button class="btn ghost" data-act="tab" data-tab="discover">${I.search} Discover</button></div></div>`;
+       <div class="row-btns center"><button class="btn primary" data-act="addFiles">${I.plus} Add songs</button><button class="btn ghost" data-act="tab" data-tab="discover">${I.search} Discover</button></div>
+       ${sync.code ? '' : `<p class="muted" style="margin-top:18px">Already use Rock Scene on another device?</p><button class="btn ghost" data-act="joinSync">${I.refresh} Paste my sync link</button>`}</div>`;
   return `${install}
     <div class="toolbar">
       <label class="search">${I.search}<input id="libSearch" type="search" placeholder="Search your library" value="${esc(state.lib.query)}" autocomplete="off"></label>
@@ -1327,7 +1328,7 @@ async function openItem(id) {
 const SYNC_KEY = 'rockscene:sync', TOMB_KEY = 'rockscene:deleted', DIRTY_KEY = 'rockscene:dirty';
 const sync = Object.assign({ code: '', last: 0, busy: false, error: '' }, JSON.parse(localStorage.getItem(SYNC_KEY) || '{}'));
 const saveSync = () => localStorage.setItem(SYNC_KEY, JSON.stringify({ code: sync.code, last: sync.last }));
-const syncLink = () => `${location.origin}/#sync=${sync.code}`;
+const syncLink = () => `${location.origin}/?sync=${sync.code}`;
 let syncTimer = 0, lastPull = 0;
 
 function markDirty() {
@@ -1458,7 +1459,7 @@ async function startSync() {
 }
 
 async function joinSync(code) {
-  code = String(code || '').trim().toLowerCase().replace(/^.*#sync=/, '');
+  code = String(code || '').trim().toLowerCase().replace(/^.*[#?&]sync=/, '').replace(/[^a-z0-9].*$/, '');
   if (!/^[a-z0-9]{16,64}$/.test(code)) return toast('That sync code doesn’t look right');
   const before = sync.code;
   sync.code = code;
@@ -1840,12 +1841,21 @@ async function updateStorageInfo() {
   if (!state.tracks.length && !localStorage.getItem('rockscene:seen')) state.tab = 'library';
   localStorage.setItem('rockscene:seen', '1');
   render();
-  const joining = (location.hash.match(/#sync=([a-z0-9]+)/i) || [])[1];
-  if (joining) {
-    history.replaceState(null, '', location.pathname + location.search);
-    if (joining.toLowerCase() !== sync.code) await joinSync(joining);
-    else syncNow({ quiet: false });
-  } else if (sync.code) syncNow();
+  // Sync links: ?sync=CODE (always a full page load) or the older #sync=CODE. Also caught while the app is already open.
+  const linkCode = () => new URLSearchParams(location.search).get('sync') || (location.hash.match(/#sync=([a-z0-9]+)/i) || [])[1];
+  const handleLink = async () => {
+    const code = linkCode();
+    if (!code) return false;
+    history.replaceState(null, '', location.pathname);
+    if (code.toLowerCase() !== sync.code) await joinSync(code);
+    else {
+      await syncNow({ quiet: false });
+      toast(`Your library is here: ${plural(state.tracks.length, 'song')}, ${plural(state.playlists.length, 'playlist')}`, 5000);
+    }
+    return true;
+  };
+  if (!(await handleLink()) && sync.code) syncNow();
+  window.addEventListener('hashchange', handleLink);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && sync.code && Date.now() - lastPull > 60000) syncNow();
     else if (document.visibilityState === 'hidden' && localStorage.getItem(DIRTY_KEY)) syncNow();
