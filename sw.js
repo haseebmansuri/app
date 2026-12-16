@@ -1,6 +1,6 @@
 // Service worker: keeps the app itself available offline.
 // Songs are stored separately in IndexedDB, so they play offline too.
-const CACHE = 'rockscene-v7';
+const CACHE = 'rockscene-v8';
 const SHELL = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
   'js/app.js', 'js/db.js', 'js/id3.js', 'js/sources.js', 'js/player.js', 'js/icons.js', 'js/spotify.js', 'js/moods.js', 'js/identify.js',
@@ -19,22 +19,23 @@ self.addEventListener('activate', (e) => {
   );
 });
 
-// Stale-while-revalidate for the app's own files; everything else goes straight to the network.
+// Network-first for the app's own files (so you always get the newest version when online);
+// the cached copy is used when offline or when the network is too slow. Everything else goes straight to the network.
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/') || req.headers.has('range')) return;
   e.respondWith(
     caches.open(CACHE).then(async (cache) => {
-      const cached = await cache.match(req, { ignoreSearch: true });
-      const network = fetch(req)
+      const network = fetch(req, { cache: 'no-cache' })
         .then((res) => { if (res.ok) cache.put(req, res.clone()); return res; })
         .catch(() => null);
-      if (cached) { e.waitUntil(network); return cached; }
-      const res = await network;
+      const slow = new Promise((r) => setTimeout(() => r(null), 4000));
+      const res = await Promise.race([network, slow]);
       if (res) return res;
-      if (req.mode === 'navigate') return cache.match('index.html');
-      return Response.error();
+      const cached = await cache.match(req, { ignoreSearch: true }) || (req.mode === 'navigate' && await cache.match('index.html'));
+      if (cached) { e.waitUntil(network); return cached; }
+      return (await network) || Response.error();
     })
   );
 });

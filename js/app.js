@@ -614,7 +614,7 @@ function filteredLibrary() {
   const { filter, sort, query } = state.lib;
   let ts = state.tracks.filter((t) =>
     filter === 'spotify' ? t.ref
-      : t.ref ? (filter === 'all' && t.source === 'found') || (filter === 'fav' && t.fav && t.previewUrl) // songs added from search show in "All"; liked Spotify songs in Favorites
+      : t.ref ? filter === 'all' || (filter === 'fav' && t.fav && t.previewUrl) // Spotify & saved songs show in "All"; liked ones in Favorites
       : filter === 'all' ? true : filter === 'offline' ? t.offline : filter === 'fav' ? t.fav : filter === 'radio' ? t.live : !t.offline && !t.live
   );
   if (query) {
@@ -639,7 +639,7 @@ function noMatch() {
 function viewLibrary() {
   const ts = filteredLibrary();
   const chips = [['all', 'All'], ['offline', 'Downloaded'], ['fav', 'Favorites'], ['stream', 'Online'], ['radio', 'Radio']];
-  if (state.tracks.some((t) => t.ref)) chips.push(['spotify', 'To find']);
+  if (state.tracks.some((t) => t.ref)) chips.push(['spotify', 'Spotify']);
   const install = deferredInstall && !settings.hideInstall
     ? `<div class="banner"><span>${I.download}</span><div><b>Install Rock Scene</b><small>Add it to your home screen like a normal app.</small></div><button class="btn primary sm" data-act="install">Install</button><button class="icon-btn" data-act="hideInstall" aria-label="Dismiss">${I.x}</button></div>` : '';
   const empty = state.tracks.length
@@ -1857,7 +1857,15 @@ async function updateStorageInfo() {
   await updateStorageInfo();
   if (state.tab === 'settings') render();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    // When a new version of the app takes over, reload once so you're never stuck on the old one.
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloaded || player.playing) return;
+      reloaded = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register('sw.js').then((r) => r.update()).catch(() => {});
   }
 })();
 
