@@ -1641,12 +1641,12 @@ function allResults(all) {
   return html;
 }
 
+// The phone's time zone says where you are better than its language (many phones in India are set to US English).
+const TZ_COUNTRY = { 'Asia/Kolkata': 'IN', 'Asia/Calcutta': 'IN', 'Asia/Karachi': 'PK', 'Asia/Dhaka': 'BD', 'Asia/Dubai': 'AE', 'Asia/Riyadh': 'SA', 'Asia/Kathmandu': 'NP', 'Asia/Katmandu': 'NP', 'Asia/Colombo': 'LK', 'Europe/London': 'GB' };
 function guessCountry() {
-  const lang = navigator.language || '';
-  const m = lang.match(/-([A-Z]{2})$/i);
-  if (m) return m[1].toUpperCase();
-  try { if (Intl.DateTimeFormat().resolvedOptions().timeZone === 'Asia/Calcutta' || Intl.DateTimeFormat().resolvedOptions().timeZone === 'Asia/Kolkata') return 'IN'; } catch {}
-  return '';
+  try { const tz = TZ_COUNTRY[Intl.DateTimeFormat().resolvedOptions().timeZone]; if (tz) return tz; } catch { /* unsupported */ }
+  const m = (navigator.language || '').match(/-([A-Z]{2})$/i);
+  return m ? m[1].toUpperCase() : '';
 }
 
 async function openItem(id) {
