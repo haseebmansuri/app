@@ -1,6 +1,6 @@
 // Service worker: keeps the app itself available offline.
 // Songs are stored separately in IndexedDB, so they play offline too.
-const CACHE = 'rockscene-v9';
+const CACHE = 'rockscene-v10';
 const SHELL = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
   'js/app.js', 'js/db.js', 'js/id3.js', 'js/sources.js', 'js/player.js', 'js/icons.js', 'js/spotify.js', 'js/moods.js', 'js/identify.js',

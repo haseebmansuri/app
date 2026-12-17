@@ -44,7 +44,21 @@ const state = {
   },
 };
 const lists = {}; // list id -> array of tracks, for click handling
-const byId = (id) => state.tracks.find((t) => t.id === id);
+// Fast lookup by id (the library can hold thousands of songs). The index rebuilds itself when songs are added or removed;
+// a song replaced in place keeps its position, so the index still finds the fresh copy.
+let idIndex = new Map(), idArr = null, idLen = -1;
+const byId = (id) => {
+  if (idArr !== state.tracks || idLen !== state.tracks.length) {
+    idIndex = new Map(state.tracks.map((t, i) => [t.id, i]));
+    idArr = state.tracks;
+    idLen = state.tracks.length;
+  }
+  const i = idIndex.get(id);
+  const t = i === undefined ? undefined : state.tracks[i];
+  if (t && t.id === id) return t;
+  if (i !== undefined) { idLen = -1; return byId(id); } // shifted: rebuild once
+  return undefined;
+};
 const libVersion = (t) => byId(t.id) || t;
 const coverOf = (t) => (t && (state.covers.get(t.id) || t.cover)) || '';
 
@@ -281,7 +295,6 @@ async function fillPreviews() {
       } catch { await sleep(30000); continue; } // rate-limited or offline: wait and retry
       const cur = byId(t.id);
       if (cur) await saveTrack({ ...cur, ...upd }, true);
-      if (upd.previewUrl && state.tab === 'playlists') render();
       await sleep(3200);
     }
   } finally { filling = false; }
@@ -492,7 +505,8 @@ function confirmBox(title, text, okLabel = 'Delete') {
 
 /* ---------------- rows ---------------- */
 function thumb(t, cls = 'thumb') {
-  const cov = coverOf(libVersion(t));
+  // Spotify covers are 640px; rows only need a small one (much less data and memory on phones).
+  const cov = coverOf(libVersion(t)).replace('/ab67616d0000b273', '/ab67616d00001e02');
   const letter = esc((t.title || '?').trim()[0] || '?');
   return `<div class="${cls}" data-letter="${letter}">${cov ? `<img src="${esc(cov)}" alt="" loading="lazy">` : ''}${t.live ? '<em class="live">LIVE</em>' : ''}</div>`;
 }
@@ -524,10 +538,33 @@ function trackRow(t, listId, i) {
   </div>`;
 }
 
+// Long lists are drawn in pages of 60 rows; more appear as you scroll (keeps phones fast with big libraries).
+const PAGE = 60;
 function trackList(tracks, listId, empty = '') {
   lists[listId] = tracks;
   if (!tracks.length) return empty;
-  return `<div class="list">${tracks.map((t, i) => trackRow(t, listId, i)).join('')}</div>`;
+  const first = tracks.slice(0, PAGE).map((t, i) => trackRow(t, listId, i)).join('');
+  const more = tracks.length > PAGE ? `<div class="more-rows" data-more="${listId}" data-next="${PAGE}"></div>` : '';
+  return `<div class="list">${first}${more}</div>`;
+}
+const moreObserver = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    const el = e.target, id = el.dataset.more, from = +el.dataset.next, all = lists[id] || [];
+    const html = all.slice(from, from + PAGE).map((t, k) => trackRow(t, id, from + k)).join('');
+    el.insertAdjacentHTML('beforebegin', html);
+    if (from + PAGE >= all.length) { moreObserver.unobserve(el); el.remove(); } else { el.dataset.next = from + PAGE; moreObserver.unobserve(el); moreObserver.observe(el); } // re-check: keeps filling on fast scrolls
+  }
+}, { rootMargin: '600px' }) : null;
+function watchMore(root) {
+  root.querySelectorAll('[data-more]').forEach((el) => {
+    if (moreObserver) moreObserver.observe(el);
+    else { // very old browsers: just draw everything
+      const id = el.dataset.more, from = +el.dataset.next;
+      el.insertAdjacentHTML('beforebegin', (lists[id] || []).slice(from).map((t, k) => trackRow(t, id, from + k)).join(''));
+      el.remove();
+    }
+  });
 }
 
 function trackMenu(t, listId) {
@@ -602,6 +639,7 @@ function render(animate = false) {
   const focusId = document.activeElement?.id;
   const caret = document.activeElement?.selectionStart;
   view.innerHTML = html;
+  watchMore(view);
   if (focusId && view.querySelector('#' + focusId)) {
     const el = view.querySelector('#' + focusId);
     el.focus();
@@ -1257,7 +1295,7 @@ function searchAll(q, tok) {
   const update = () => {
     if (tok !== d.token || state.tab !== 'discover' || state.mood.id || d.item) return;
     const el = $('#discResults');
-    if (el) el.innerHTML = discResults();
+    if (el) { el.innerHTML = discResults(); watchMore(el); }
   };
   const settle = (p, key, n) => p.then((r) => (all[key] = r.slice(0, n))).catch(() => (all[key] = [])).finally(update);
   settle(finder.itunesSearch(q, guessCountry()).then((r) => (r.length ? r : finder.itunesSearch(q))).then((r) => r.map(foundTrack)), 'songs', 10);
@@ -1727,6 +1765,7 @@ document.addEventListener('input', (e) => {
     state.lib.query = e.target.value;
     const ts = filteredLibrary();
     $('#libList').innerHTML = trackList(ts, 'lib', noMatch());
+    watchMore($('#libList'));
   }
 });
 

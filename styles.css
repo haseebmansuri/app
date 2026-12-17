@@ -477,3 +477,11 @@ body::before { /* slow-moving glow behind everything */
 .sync-link { background: var(--bg2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 10px 0; overflow-wrap: anywhere; }
 .sync-link code { font-size: 12.5px; color: var(--text); }
 .sync-promo .btn { flex: none; margin-right: 6px; }
+
+/* performance: keep phones cool and smooth */
+body::before { animation: none; }
+.tabs, .toast { backdrop-filter: none; -webkit-backdrop-filter: none; }
+.mood-card { animation: none; }
+.view.enter .mood-card { animation: rise .5s var(--ease) both; animation-delay: calc(.08s + var(--i, 0) * 35ms); }
+.mini.on .thumb { animation: none; }
+.more-rows { height: 1px; }
