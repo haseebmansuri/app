@@ -540,11 +540,13 @@ function trackRow(t, listId, i) {
 
 // Long lists are drawn in pages of 60 rows; more appear as you scroll (keeps phones fast with big libraries).
 const PAGE = 60;
+let shownRows = {}; // rows already drawn per list, so a quick redraw (song change, ♥) doesn't shrink the list and jump the page
 function trackList(tracks, listId, empty = '') {
   lists[listId] = tracks;
   if (!tracks.length) return empty;
-  const first = tracks.slice(0, PAGE).map((t, i) => trackRow(t, listId, i)).join('');
-  const more = tracks.length > PAGE ? `<div class="more-rows" data-more="${listId}" data-next="${PAGE}"></div>` : '';
+  const n = Math.max(PAGE, shownRows[listId] || 0);
+  const first = tracks.slice(0, n).map((t, i) => trackRow(t, listId, i)).join('');
+  const more = tracks.length > n ? `<div class="more-rows" data-more="${listId}" data-next="${n}"></div>` : '';
   return `<div class="list">${first}${more}</div>`;
 }
 const moreObserver = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
@@ -553,6 +555,7 @@ const moreObserver = 'IntersectionObserver' in window ? new IntersectionObserver
     const el = e.target, id = el.dataset.more, from = +el.dataset.next, all = lists[id] || [];
     const html = all.slice(from, from + PAGE).map((t, k) => trackRow(t, id, from + k)).join('');
     el.insertAdjacentHTML('beforebegin', html);
+    shownRows[id] = from + PAGE;
     if (from + PAGE >= all.length) { moreObserver.unobserve(el); el.remove(); } else { el.dataset.next = from + PAGE; moreObserver.unobserve(el); moreObserver.observe(el); } // re-check: keeps filling on fast scrolls
   }
 }, { rootMargin: '600px' }) : null;
@@ -629,6 +632,7 @@ function render(animate = false) {
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
   const view = $('#view');
   if (animate) { // replay the entrance animation only when the screen really changes
+    shownRows = {};
     view.classList.remove('enter');
     void view.offsetWidth;
     view.classList.add('enter');
@@ -1668,7 +1672,7 @@ const actions = {
     await saveFound(t);
   },
   webSearch: (el) => { state.tab = 'discover'; state.mood.id = null; state.disc.item = null; state.disc.source = 'all'; runSearch(el.dataset.v); window.scrollTo(0, 0); },
-  libFilter: (el) => { state.lib.filter = el.dataset.v; render(); },
+  libFilter: (el) => { state.lib.filter = el.dataset.v; shownRows.lib = 0; render(); },
   libSort: () => menu('Sort by', [
     { label: 'Recently added', fn: () => { state.lib.sort = 'recent'; render(); } },
     { label: 'Title A–Z', fn: () => { state.lib.sort = 'title'; render(); } },
@@ -1764,6 +1768,7 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'libSearch') {
     state.lib.query = e.target.value;
     const ts = filteredLibrary();
+    shownRows.lib = 0; // new search/filter starts from the top
     $('#libList').innerHTML = trackList(ts, 'lib', noMatch());
     watchMore($('#libList'));
   }
