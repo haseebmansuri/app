@@ -242,9 +242,11 @@ export class Player extends EventTarget {
   /* ----- remember queue between app launches ----- */
   save() {
     try {
+      // Keep at most 500 songs around the current one, so a long queue still resumes on the right song.
+      const from = Math.max(0, Math.min(this.index - 100, this.queue.length - 500));
       localStorage.setItem(KEY, JSON.stringify({
-        queue: this.queue.slice(0, 500).map(strip),
-        index: this.index,
+        queue: this.queue.slice(from, from + 500).map(strip),
+        index: this.index - from,
         time: this.isLive ? 0 : this.audio.currentTime || 0,
         shuffle: this.shuffle,
         repeat: this.repeat,

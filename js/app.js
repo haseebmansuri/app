@@ -6,6 +6,10 @@ import { I } from './icons.js';
 import { parseSpotifyFiles, matchKey, norm, firstArtist, refId } from './spotify.js';
 import { MOODS, LANGS, moodById, moodMix } from './moods.js';
 import * as finder from './identify.js';
+import {
+  baseId, artistsOf, artistKey, recordPlay, history as listenHistory, clearHistory, searches, addSearch, clearSearches,
+  seededShuffle, today, thisWeek, buildGraph, related, neighbours, topArtists, makeMixes, onRepeat, rediscover, fetchLyrics,
+} from './extras.js';
 
 /* ---------------- helpers ---------------- */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -27,13 +31,15 @@ const saveSettings = () => localStorage.setItem('rockscene:settings', JSON.strin
 
 /* ---------------- state ---------------- */
 const state = {
-  tab: 'library',
+  tab: 'home',
   tracks: [],
   playlists: [],
   covers: new Map(), // track id -> object URL of stored cover
   lib: { filter: 'all', sort: 'recent', query: '' },
   disc: { source: 'all', query: '', results: null, loading: false, error: null, item: null, token: 0 },
   openPlaylist: null,
+  home: { page: null, chart: null, chartBusy: false, finds: null, findsBusy: false },
+  artist: null, // { name, popular, loading } while an artist page is open
   downloads: new Map(), // track id -> progress 0..1
   mood: { id: null, lang: settings.moodLang || '', source: 'archive', results: null, loading: false, error: null, token: 0 },
   ident: {
@@ -321,6 +327,9 @@ function refMenu(t, listId) {
     { label: 'Find a free full version online', icon: 'search', fn: () => findOnline(t) },
     { label: 'I have this song — pick the file', icon: 'folder', fn: () => { pendingLink = t; $('#linkInput').click(); } },
     { label: 'Add to playlist', icon: 'list', fn: () => pickPlaylist(t) },
+    t.previewUrl && { label: 'Start song radio', icon: 'radio', fn: () => startRadio(t) },
+    t.artist && { label: 'Go to artist', icon: 'smile', fn: () => openArtist(artistsOf(t.artist)[0]) },
+    { label: 'Share', icon: 'share', fn: () => shareSong(t) },
     { label: 'Play the full song on YouTube', icon: 'external', fn: () => window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(`${t.title} ${t.artist}`)}`, '_blank', 'noopener') },
     pl && { label: 'Remove from this playlist', icon: 'x', fn: () => removeFromPlaylist(pl, t.id) },
     { label: 'Remove this song', icon: 'trash', danger: true, fn: () => deleteTrack(t) },
@@ -583,6 +592,9 @@ function trackMenu(t, listId) {
     !inLib && { label: t.live ? 'Save station to library' : 'Add to library', icon: 'plus', fn: () => addToLibrary(t) },
     !t.live && { label: 'Add to playlist', icon: 'list', fn: () => pickPlaylist(t) },
     { label: lt.fav ? 'Remove from favorites' : 'Add to favorites', icon: 'heart', fn: () => toggleFav(t) },
+    !t.live && { label: 'Start song radio', icon: 'radio', fn: () => startRadio(lt) },
+    !t.live && t.artist && { label: 'Go to artist', icon: 'smile', fn: () => openArtist(artistsOf(t.artist)[0]) },
+    !t.live && { label: 'Share', icon: 'share', fn: () => shareSong(t) },
     canDl && !lt.offline && { label: 'Download for offline', icon: 'download', fn: () => downloadTrack(t) },
     canDl && lt.offline && { label: 'Remove download', icon: 'cloud', fn: () => removeDownload(lt) },
     pl && { label: 'Remove from this playlist', icon: 'x', fn: () => removeFromPlaylist(pl, t.id) },
@@ -624,11 +636,11 @@ async function removeFromPlaylist(id, trackId) {
 }
 
 /* ---------------- views ---------------- */
-const TITLES = { library: 'Your Library', discover: 'Discover', identify: 'Find a song', playlists: 'Playlists', settings: 'Settings' };
+const TITLES = { home: 'Home', library: 'Your Library', discover: 'Search', identify: 'Find a song', playlists: 'Playlists', settings: 'Settings' };
 
 let enterTimer;
 function render(animate = false) {
-  $('#viewTitle').textContent = TITLES[state.tab];
+  $('#viewTitle').textContent = state.tab === 'home' ? greeting() : TITLES[state.tab];
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
   const view = $('#view');
   if (animate) { // replay the entrance animation only when the screen really changes
@@ -639,7 +651,7 @@ function render(animate = false) {
     clearTimeout(enterTimer);
     enterTimer = setTimeout(() => view.classList.remove('enter'), 900);
   } else view.classList.remove('enter'); // a quick re-render shouldn't make the screen fade in again
-  const html = { library: viewLibrary, discover: viewDiscover, identify: viewIdentify, playlists: viewPlaylists, settings: viewSettings }[state.tab]();
+  const html = state.artist ? viewArtist() : { home: viewHome, library: viewLibrary, discover: viewDiscover, identify: viewIdentify, playlists: viewPlaylists, settings: viewSettings }[state.tab]();
   const focusId = document.activeElement?.id;
   const caret = document.activeElement?.selectionStart;
   view.innerHTML = html;
@@ -726,7 +738,10 @@ function viewDiscover() {
     jamendo: 'Creative Commons songs from independent artists. Stream or download. Needs a free key (Settings).',
   }[d.source];
   const searching = d.loading || d.error || d.results;
-  const home = `<section class="hero"><p class="eyebrow">${greeting()}</p><h2>What’s the mood?</h2></section>
+  const recentQ = searches();
+  const recentBlock = recentQ.length ? `<h3 class="section-h"><span>Recent searches</span><button class="link-btn" data-act="clearSearches">Clear</button></h3>
+    <div class="chips">${recentQ.map((q) => `<button class="chip recent-q" data-act="quick" data-v="${esc(q)}">${I.search}${esc(q)}</button>`).join('')}</div>` : '';
+  const home = `${recentBlock}<section class="hero"><p class="eyebrow">${greeting()}</p><h2>What’s the mood?</h2></section>
     <div class="mood-grid">${MOODS.map((m, k) => `<button class="mood-card" data-act="openMood" data-v="${m.id}" style="--c1:${m.colors[0]};--c2:${m.colors[1]};--i:${k}"><span class="mood-emoji">${m.emoji}</span><b>${m.label}</b><small>${m.sub}</small></button>`).join('')}</div>
     <button class="promo" data-act="tab" data-tab="identify"><span class="promo-ic">${I.mic}</span><div><b>Song stuck in your head?</b><small>Hum it, say the words, or let Rock Scene listen.</small></div>${I.back.replace('<svg', '<svg style="transform:scaleX(-1)"')}</button>`;
   return `<div class="seg seg4">${segs.map(([k, l, ic]) => `<button class="${d.source === k ? 'on' : ''}" data-act="discSource" data-v="${k}">${ic}<span>${l}</span></button>`).join('')}</div>
@@ -816,6 +831,284 @@ function viewArchiveItem(item) {
     ${trackList(tracks, 'item', `<div class="empty"><p>No playable MP3 files in this item.</p></div>`)}`;
 }
 
+/* ---------------- home ---------------- */
+// Made-for-you mixes, recently played, charts and your top artists, all worked out on this device from your library.
+const isPlayable = (t) => !!playableOf(t);
+let fyMemo = { key: '', g: null, mixes: [], artists: [] };
+function forYou() {
+  const key = `${state.tracks.length}|${state.playlists.length}|${state.playlists.reduce((a, p) => a + p.trackIds.length, 0)}|${today()}`;
+  if (fyMemo.key !== key) {
+    const g = buildGraph(state.tracks, state.playlists);
+    fyMemo = { key, g, mixes: makeMixes(g, state.playlists, isPlayable), artists: topArtists(g, isPlayable, 12) };
+  }
+  const { g } = fyMemo;
+  const finds = state.home.finds?.length
+    ? [{ id: 'finds', kind: 'finds', name: 'Weekly Finds', sub: 'New-to-you songs from artists you love · fresh every Monday', tracks: state.home.finds }] : [];
+  return { g, mixes: [...fyMemo.mixes, ...[onRepeat(g, isPlayable), rediscover(g, isPlayable)].filter(Boolean), ...finds], artists: fyMemo.artists };
+}
+const graph = () => forYou().g;
+const COUNTRY = { in: 'India', us: 'USA', gb: 'UK', pk: 'Pakistan', ae: 'UAE', ca: 'Canada', au: 'Australia', bd: 'Bangladesh', sa: 'Saudi Arabia' };
+const chartCc = () => (guessCountry() || 'us').toLowerCase();
+const chartName = () => `Top songs · ${COUNTRY[state.home.chart?.cc || chartCc()] || (state.home.chart?.cc || chartCc()).toUpperCase()}`;
+function homeList(id) {
+  if (id === 'chart') return { id: 'chart', kind: 'chart', name: chartName(), sub: 'Most played today · 30-second previews', tracks: (state.home.chart?.songs || []).map(foundTrack) };
+  return forYou().mixes.find((m) => m.id === id);
+}
+
+const small = (c) => String(c || '').replace('/ab67616d0000b273', '/ab67616d00001e02');
+function collage(tracks, cls) {
+  const covers = [...new Set(tracks.map((t) => small(coverOf(libVersion(t)) || t.cover)).filter(Boolean))].slice(0, 4);
+  if (covers.length === 4) return `<div class="${cls} grid4">${covers.map((c) => `<img src="${esc(c)}" alt="" loading="lazy">`).join('')}</div>`;
+  return `<div class="${cls}" data-letter="${esc((tracks[0]?.title || '♪')[0])}">${covers[0] ? `<img src="${esc(covers[0])}" alt="" loading="lazy">` : ''}</div>`;
+}
+const hsec = (title, body, more = '') => `<section class="hsec"><h3 class="section-h"><span>${title}</span>${more}</h3>${body}</section>`;
+const hrow = (cards) => `<div class="hrow">${cards}</div>`;
+const mixCard = (m) => `<div class="hcard" data-act="openMix" data-id="${m.id}"><div class="hc-wrap">${collage(m.tracks, 'hc-art')}
+  <button class="hplay" data-act="playMix" data-id="${m.id}" aria-label="Play ${esc(m.name)}">${I.play}</button></div><b>${esc(m.name)}</b><small>${esc(m.sub)}</small></div>`;
+const songCard = (t, listId, i) => `<div class="hcard" data-act="play" data-list="${listId}" data-i="${i}"><div class="hc-wrap">${thumb(t, 'hc-art')}</div><b>${esc(t.title)}</b><small>${esc(t.artist || '')}</small></div>`;
+function artistCircle(a) {
+  const cov = small(a.songs.map((t) => coverOf(libVersion(t)) || t.cover).find(Boolean));
+  return `<div class="acard" data-act="openArtist" data-v="${esc(a.name)}"><div class="a-art" data-letter="${esc(a.name[0] || '?')}">${cov ? `<img src="${esc(cov)}" alt="" loading="lazy">` : ''}</div><b>${esc(a.name)}</b></div>`;
+}
+
+// Songs you played lately, as something that can play again.
+function resolveHist(x) {
+  const lib = byId(baseId(x.id));
+  if (lib) return lib.live || isPlayable(lib) ? lib : null;
+  return x.live || x.url ? x : null;
+}
+
+function viewHome() {
+  const h = state.home;
+  if (h.page) return viewHomePage();
+  setTimeout(() => { loadChart(); loadFinds(); }, 0);
+  const fy = forYou();
+  const pc = JSON.parse(localStorage.getItem('rockscene:plays') || '{}');
+  const lastPlayed = (p) => p.trackIds.reduce((m, id) => Math.max(m, pc[id]?.[1] || 0), 0) || p.createdAt / 1e3;
+  const favN = state.tracks.filter((t) => t.fav && isPlayable(t)).length;
+  const tiles = [
+    favN && `<button class="qtile" data-act="smartList" data-v="fav"><div class="q-art smart">${I.heartFill}</div><b>Favorites</b></button>`,
+    ...state.playlists.slice().sort((a, b) => lastPlayed(b) - lastPlayed(a)).slice(0, 5)
+      .map((p) => `<button class="qtile" data-act="goPlaylist" data-id="${esc(p.id)}">${collage(p.trackIds.slice(0, 12).map(byId).filter(Boolean), 'q-art')}<b>${esc(p.name)}</b></button>`),
+  ].filter(Boolean);
+  const recent = listenHistory().map(resolveHist).filter(Boolean).slice(0, 15);
+  lists.hrecent = recent;
+  const chart = (h.chart?.songs || []).map(foundTrack);
+  lists.hchart = chart;
+  const welcome = state.tracks.length ? '' : `<section class="card-box welcome"><h3>${I.sparkle} Make Rock Scene yours</h3>
+    <p>Bring your music in and this page fills up with your own mixes, recently played songs and favourite artists.</p>
+    <div class="row-btns"><button class="btn primary" data-act="spotifyHelp">${I.upload}<span>Import from Spotify</span></button>
+    <button class="btn ghost" data-act="addFiles">${I.plus}<span>Add songs</span></button>
+    ${sync.code ? '' : `<button class="btn ghost" data-act="joinSync">${I.refresh}<span>Paste my sync link</span></button>`}</div></section>`;
+  return `${welcome}
+    ${tiles.length ? `<div class="qgrid">${tiles.join('')}</div>` : ''}
+    ${recent.length ? hsec('Recently played', hrow(recent.map((t, i) => songCard(t, 'hrecent', i)).join('')), `<button class="link-btn" data-act="clearHistory">Clear</button>`) : ''}
+    ${fy.mixes.length ? hsec('Made for you', hrow(fy.mixes.map(mixCard).join(''))) : ''}
+    ${chart.length ? hsec(chartName(), hrow(chart.slice(0, 12).map((t, i) => songCard(t, 'hchart', i)).join('')), `<button class="link-btn" data-act="openChart">See all</button>`) : ''}
+    ${fy.artists.length ? hsec('Your top artists', hrow(fy.artists.map(artistCircle).join(''))) : ''}
+    ${hsec('Moods', `<div class="hrow moods">${MOODS.map((m) => `<button class="mchip" data-act="homeMood" data-v="${m.id}" style="--c1:${m.colors[0]};--c2:${m.colors[1]}"><span>${m.emoji}</span>${esc(m.label)}</button>`).join('')}</div>`)}`;
+}
+
+function viewHomePage() {
+  const h = state.home;
+  const m = homeList(h.page.type === 'chart' ? 'chart' : h.page.id);
+  if (!m || !m.tracks.length) { h.page = null; return viewHome(); }
+  return `<button class="back" data-act="closeHomePage">${I.back}<span>Home</span></button>
+    <div class="album-head">${collage(m.tracks, 'album-art')}<div><h2>${esc(m.name)}</h2><p class="muted">${esc(m.sub)}</p><p class="muted">${plural(m.tracks.length, 'song')}</p></div></div>
+    <div class="actions wrap"><button class="btn round" data-act="playAll" data-list="hpage">${I.play}<span>Play</span></button>
+      <button class="btn ghost round" data-act="shuffleAll" data-list="hpage">${I.shuffle}<span>Shuffle</span></button>
+      <button class="btn ghost round" data-act="saveMix">${I.plus}<span>Save as playlist</span></button></div>
+    ${trackList(m.tracks, 'hpage')}`;
+}
+
+async function loadChart() {
+  const h = state.home;
+  if (h.chartBusy || h.chart || !navigator.onLine) return;
+  const cc = chartCc();
+  let cached = null;
+  try { cached = JSON.parse(localStorage.getItem('rockscene:chart') || 'null'); } catch { /* ignore */ }
+  if (cached?.cc === cc && Date.now() - cached.at < 6 * 36e5 && cached.songs?.length) { h.chart = cached; return state.tab === 'home' && !state.artist && render(); }
+  h.chartBusy = true;
+  try {
+    const r = await fetch(`/api/charts?cc=${cc}`);
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    h.chart = { cc, at: Date.now(), songs: d.songs || [] };
+    try { localStorage.setItem('rockscene:chart', JSON.stringify(h.chart)); } catch { /* full */ }
+  } catch { h.chart = cached || { cc, at: Date.now(), songs: [] }; }
+  h.chartBusy = false;
+  if (state.tab === 'home' && !state.artist && !h.page && h.chart.songs.length) render();
+}
+
+// Weekly Finds: songs by your top artists that aren't in your library yet. Picked once a week.
+async function loadFinds() {
+  const h = state.home;
+  if (h.findsBusy || h.finds) return;
+  const wk = thisWeek();
+  let cached = null;
+  try { cached = JSON.parse(localStorage.getItem('rockscene:finds') || 'null'); } catch { /* ignore */ }
+  if (cached?.week === wk && cached.songs?.length) { h.finds = cached.songs; return state.tab === 'home' && !state.artist && !h.page && render(); }
+  const arts = forYou().artists.slice(0, 4);
+  if (arts.length < 2 || !navigator.onLine) { h.finds = []; return; }
+  h.findsBusy = true;
+  const have = new Set(state.tracks.map((t) => matchKey(t.title, t.artist)));
+  const out = [], seen = new Set();
+  for (const a of arts) {
+    const res = await finder.itunesSearch(a.name, guessCountry()).catch(() => []);
+    for (const r of seededShuffle(res, wk + a.key)) {
+      const k = matchKey(r.title, r.artist);
+      if (!r.preview || have.has(k) || seen.has(k) || !artistsOf(r.artist).some((x) => artistKey(x) === a.key)) continue;
+      seen.add(k);
+      out.push(foundTrack(r));
+      if (out.filter((t) => artistsOf(t.artist).some((x) => artistKey(x) === a.key)).length >= 6) break;
+    }
+    await sleep(1200);
+  }
+  h.findsBusy = false;
+  h.finds = seededShuffle(out, wk);
+  try { localStorage.setItem('rockscene:finds', JSON.stringify({ week: wk, songs: h.finds })); } catch { /* full */ }
+  if (state.tab === 'home' && !state.artist && !h.page && h.finds.length) render();
+}
+
+/* ---------------- artist pages ---------------- */
+async function openArtist(name) {
+  name = String(name || '').trim();
+  if (!name) return;
+  closeSheet();
+  state.artist = { name, popular: null, loading: true };
+  render(true);
+  window.scrollTo(0, 0);
+  const key = artistKey(name);
+  try {
+    const res = await finder.itunesSearch(name, guessCountry()).then((r) => (r.length ? r : finder.itunesSearch(name)));
+    const theirs = res.filter((r) => r.preview && artistsOf(r.artist).some((x) => artistKey(x) === key));
+    if (state.artist?.name !== name) return;
+    state.artist.popular = (theirs.length ? theirs : res.filter((r) => r.preview && norm(r.artist).includes(key))).slice(0, 10).map(foundTrack);
+  } catch { if (state.artist?.name === name) state.artist.popular = []; }
+  if (state.artist?.name !== name) return;
+  state.artist.loading = false;
+  render();
+}
+
+function viewArtist() {
+  const a = state.artist;
+  const g = graph();
+  const key = artistKey(a.name);
+  const mine = (g.byArtist.get(key)?.songs || []).map(libVersion).filter((t) => byId(t.id));
+  const pop = a.popular || [];
+  lists.artall = [...mine, ...pop];
+  const rel = related(g, [key], 10).map((k) => g.byArtist.get(k));
+  const cov = mine.map((t) => coverOf(t)).find(Boolean) || pop[0]?.cover || '';
+  return `<button class="back" data-act="closeArtist">${I.back}<span>Back</span></button>
+    <div class="artist-hero"><div class="a-art big" data-letter="${esc(a.name[0] || '?')}">${cov ? `<img src="${esc(cov)}" alt="">` : ''}</div>
+      <h2>${esc(a.name)}</h2><p class="muted">${mine.length ? `${plural(mine.length, 'song')} in your library` : 'Not in your library yet'}</p></div>
+    <div class="actions wrap center"><button class="btn round" data-act="playAll" data-list="artall">${I.play}<span>Play</span></button>
+      <button class="btn ghost round" data-act="shuffleAll" data-list="artall">${I.shuffle}<span>Shuffle</span></button>
+      <button class="btn ghost round" data-act="artistRadio">${I.radio}<span>Artist radio</span></button></div>
+    ${hsec('Popular', a.loading ? skeleton(5) : pop.length ? trackList(pop, 'artpop') : '<p class="hint">No previews found for this artist.</p>')}
+    ${mine.length ? hsec('In your library', trackList(mine, 'artlib')) : ''}
+    ${rel.length ? hsec('Fans also like', hrow(rel.map(artistCircle).join(''))) : ''}`;
+}
+
+/* ---------------- song & artist radio ---------------- */
+// A never-ending feel: the song, more by the same artists, artists you keep next to them, and a few new ones from online.
+async function startRadio(seed, artistName) {
+  const g = graph();
+  const s = seed && libVersion(seed);
+  const names = s ? artistsOf(s.artist) : [artistName];
+  const keys = names.map(artistKey).filter(Boolean);
+  const label = s ? s.title : artistName;
+  toast(`Starting ${label} radio…`);
+  const salt = String(Math.random());
+  const from = (ks, n) => ks.flatMap((k) => seededShuffle((g.byArtist.get(k)?.songs || []).filter(isPlayable), salt + k).slice(0, n));
+  const pool = [...from(keys, 10), ...from(related(g, keys, 6), 6), ...(s ? neighbours(g, state.playlists, s.id, 4).filter(isPlayable) : [])];
+  try {
+    const have = new Set(state.tracks.map((t) => matchKey(t.title, t.artist)));
+    const res = await finder.itunesSearch(names[0] || label, guessCountry());
+    pool.push(...res.filter((r) => r.preview && !have.has(matchKey(r.title, r.artist))).slice(0, 10).map(foundTrack));
+  } catch { /* offline: library songs only */ }
+  const first = s ? playableOf(s) : null;
+  const seen = new Set(first ? [first.id] : []);
+  const rest = seededShuffle(pool, salt).map(playableOf).filter((t) => t && !seen.has(t.id) && seen.add(t.id));
+  const list = [first, ...rest].filter(Boolean).slice(0, 60);
+  if (list.length < 2) return toast('Not enough songs for a radio yet — add more by this artist');
+  if (player.shuffle) player.toggleShuffle();
+  player.playList(list, 0);
+  toast(`${label} radio · ${plural(list.length, 'song')}`);
+}
+
+/* ---------------- share a song ---------------- */
+async function shareSong(t) {
+  const url = `${location.origin}/?q=${encodeURIComponent(`${t.title} ${firstArtist(t.artist)}`.trim())}`;
+  const text = `${t.title}${t.artist ? ' – ' + t.artist : ''} on Rock Scene`;
+  if (navigator.share) { try { await navigator.share({ title: t.title, text, url }); } catch { /* cancelled */ } return; }
+  try { await navigator.clipboard.writeText(`${text}: ${url}`); toast('Song link copied'); } catch { toast(url, 6000); }
+}
+
+/* ---------------- lyrics ---------------- */
+const lyr = { open: false, for: '', data: null, loading: false, error: '', idx: -1, synced: false };
+function toggleLyrics() {
+  lyr.open = !lyr.open;
+  $('#player').classList.toggle('show-lyrics', lyr.open);
+  $('#pLyricsBtn').classList.toggle('on', lyr.open);
+  if (lyr.open) loadLyrics();
+}
+async function loadLyrics() {
+  const t = player.current;
+  if (!t) return;
+  if (lyr.for === t.id && (lyr.data || lyr.loading || lyr.error)) return drawLyrics();
+  Object.assign(lyr, { for: t.id, data: null, loading: true, error: '', idx: -1 });
+  drawLyrics();
+  if (t.live) { Object.assign(lyr, { loading: false, error: 'Live radio has no lyrics.' }); return drawLyrics(); }
+  const id = t.id;
+  try {
+    const full = t.preview ? 0 : (isFinite(player.audio.duration) ? player.audio.duration : t.duration || 0);
+    const d = await fetchLyrics(t, full);
+    if (lyr.for !== id) return;
+    Object.assign(lyr, { data: d, loading: false, error: d ? '' : 'No lyrics found for this song.' });
+  } catch {
+    if (lyr.for !== id) return;
+    Object.assign(lyr, { loading: false, error: navigator.onLine ? 'Lyrics are unavailable right now.' : 'Lyrics need an internet connection.' });
+  }
+  drawLyrics();
+}
+function drawLyrics() {
+  const el = $('#pLyrics');
+  const t = player.current;
+  if (lyr.loading) { el.innerHTML = '<div class="lyr-msg"><span class="spin"></span></div>'; return; }
+  if (lyr.error || !lyr.data) { el.innerHTML = `<div class="lyr-msg">${esc(lyr.error)}</div>`; return; }
+  const d = lyr.data;
+  if (d.instrumental) { el.innerHTML = '<div class="lyr-msg">♪ Instrumental</div>'; return; }
+  lyr.synced = !!(d.synced && !t?.preview);
+  const lines = lyr.synced ? d.synced : (d.plain || (d.synced || []).map((l) => l.text).join('\n')).split('\n').map((text) => ({ text }));
+  el.innerHTML = `${t?.preview ? '<p class="lyr-note">30-second preview · full lyrics, not synced</p>' : ''}
+    <div class="lyr-lines${lyr.synced ? ' synced' : ''}">${lines.map((l, k) => `<p data-k="${k}"${lyr.synced ? ` data-t="${l.t}"` : ''}>${esc(l.text) || '♪'}</p>`).join('')}</div>
+    <p class="lyr-src">Lyrics: ${esc(d.source)} · LRCLIB</p>`;
+  el.scrollTop = 0;
+  lyr.idx = -1;
+  syncLyrics();
+}
+function syncLyrics() {
+  if (!lyr.open || !lyr.synced || !lyr.data?.synced) return;
+  const L = lyr.data.synced, time = player.audio.currentTime + 0.3;
+  let lo = 0, hi = L.length - 1, k = -1;
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (L[m].t <= time) { k = m; lo = m + 1; } else hi = m - 1; }
+  if (k === lyr.idx) return;
+  lyr.idx = k;
+  const el = $('#pLyrics');
+  el.querySelector('p.on')?.classList.remove('on');
+  const p = k >= 0 ? el.querySelector(`.lyr-lines p[data-k="${k}"]`) : null;
+  if (p) { p.classList.add('on'); el.scrollTo({ top: p.offsetTop - el.clientHeight * 0.38, behavior: 'smooth' }); }
+}
+
+/* ---------------- full player open/close + swipes ---------------- */
+let miniSwiped = false;
+function openPlayerNow() {
+  $('#player').classList.remove('hidden');
+  requestAnimationFrame(() => $('#player').classList.add('open'));
+  if (lyr.open) loadLyrics();
+}
+
 /* ---------------- find a song (identify) ---------------- */
 const ID_MODES = [['nearby', 'Song playing', I.wave], ['hum', 'Hum a tune', I.mic], ['words', 'Say words', I.type]];
 const acrReady = () => !!(settings.acrHost && settings.acrKey && settings.acrSecret);
@@ -882,6 +1175,9 @@ function previewMenu(t) {
     { label: 'Search live radio for this artist', icon: 'radio', fn: () => { state.tab = 'discover'; state.mood.id = null; state.disc.source = 'radio'; runSearch(firstArtist(t.artist) || t.title); } },
     { label: 'Add to my library', icon: 'plus', fn: () => saveFound(t) },
     { label: 'Add to playlist', icon: 'list', fn: async () => pickPlaylist(await saveFound(t, true)) },
+    t.url && { label: 'Start song radio', icon: 'radio', fn: () => startRadio(t) },
+    t.artist && { label: 'Go to artist', icon: 'smile', fn: () => openArtist(artistsOf(t.artist)[0]) },
+    { label: 'Share', icon: 'share', fn: () => shareSong(t) },
     { label: 'Play the full song on YouTube', icon: 'external', fn: () => window.open(`https://www.youtube.com/results?search_query=${encodeURIComponent(`${t.title} ${t.artist}`)}`, '_blank', 'noopener') },
     t.link && { label: 'Open song page', icon: 'external', fn: () => window.open(t.link, '_blank', 'noopener') },
   ], t.artist);
@@ -1174,6 +1470,10 @@ function renderPlayerUI() {
   $('#pDownload').innerHTML = lt.offline ? I.check : I.download;
   $('#pSleep').classList.toggle('on', !!sleepTimer || player.stopAfterCurrent);
   $('#player').classList.toggle('live', !!t.live);
+  const nx = !t.live && (player.queue[player.index + 1] || (player.repeat === 'all' && player.queue.length > 1 ? player.queue[0] : null));
+  $('#pNext').hidden = !nx;
+  if (nx) $('#pNext').innerHTML = `<small>Up next</small><span>${esc(nx.title)}${nx.artist ? ' · ' + esc(nx.artist) : ''}</span>`;
+  $('#pLyricsBtn').classList.toggle('on', lyr.open);
   renderTime();
   // eq animation in rows
   document.querySelectorAll('.eq').forEach((e) => e.classList.toggle('on', player.playing));
@@ -1263,6 +1563,7 @@ function queueSheet() {
 async function runSearch(q) {
   const d = state.disc;
   d.query = q ?? d.query;
+  if (q) addSearch(q);
   d.item = null;
   d.loading = true;
   d.error = null;
@@ -1601,6 +1902,8 @@ function listFromEl(el) {
 const actions = {
   tab: (el) => {
     const s = state.ident;
+    state.artist = null;
+    if (state.tab === 'home' && el.dataset.tab === 'home') state.home.page = null;
     if (el.dataset.tab !== 'identify' && s.ctrl) { s.cancel = true; s.ctrl.stop(); }
     if (state.tab === el.dataset.tab) { // tapping the current tab goes back to its start
       if (state.tab === 'discover') { state.mood.id = null; state.disc.item = null; }
@@ -1738,7 +2041,7 @@ const actions = {
   },
   exportLib: () => exportLib(),
   // player
-  openPlayer: () => { $('#player').classList.remove('hidden'); requestAnimationFrame(() => $('#player').classList.add('open')); },
+  openPlayer: () => { if (!miniSwiped) openPlayerNow(); },
   closePlayer: () => { $('#player').classList.remove('open'); setTimeout(() => $('#player').classList.add('hidden'), 250); },
   toggle: () => player.toggle(),
   next: () => player.next(),
@@ -1755,6 +2058,39 @@ const actions = {
   sleep: () => sleepMenu(),
   queue: () => queueSheet(),
   moreCurrent: () => player.current && trackMenu(player.current, 'now'),
+  lyrics: () => toggleLyrics(),
+  startRadioCurrent: () => { const t = player.current; if (!t || t.live) return toast('Radio works from a song'); startRadio(t); },
+  artistCurrent: () => { const t = player.current; if (!t?.artist || t.live) return; actions.closePlayer(); openArtist(artistsOf(t.artist)[0]); },
+  // home
+  openMix: (el) => { state.home.page = { type: 'mix', id: el.dataset.id }; render(true); window.scrollTo(0, 0); },
+  openChart: () => { state.home.page = { type: 'chart' }; render(true); window.scrollTo(0, 0); },
+  closeHomePage: () => { state.home.page = null; render(true); },
+  playMix: (el) => {
+    const m = homeList(el.dataset.id);
+    const l = (m?.tracks || []).map(playableOf).filter(Boolean);
+    if (!l.length) return toast('Nothing to play here yet');
+    buzz(6);
+    player.playList(l, 0);
+  },
+  saveMix: async () => {
+    const m = homeList(state.home.page?.type === 'chart' ? 'chart' : state.home.page?.id);
+    if (!m) return;
+    const name = await askText('Save as playlist', m.name);
+    if (!name) return;
+    const ids = [];
+    for (const t of m.tracks) { const lt = byId(t.id) || (t.preview ? await saveFound(t, true) : await addToLibrary(t, true)); if (lt && !ids.includes(lt.id)) ids.push(lt.id); }
+    await savePlaylist({ id: 'pl:' + uid(), name, trackIds: ids, createdAt: Date.now() });
+    toast(`Saved “${name}” to your playlists`);
+    render();
+  },
+  goPlaylist: (el) => { state.tab = 'playlists'; state.openPlaylist = el.dataset.id; render(true); window.scrollTo(0, 0); },
+  homeMood: (el) => { state.tab = 'discover'; state.disc.item = null; Object.assign(state.mood, { id: el.dataset.v }); runMood(); window.scrollTo(0, 0); },
+  clearHistory: () => { clearHistory(); toast('Listening history cleared'); render(); },
+  // artists
+  openArtist: (el) => openArtist(el.dataset.v),
+  closeArtist: () => { state.artist = null; render(true); window.scrollTo(0, 0); },
+  artistRadio: () => state.artist && startRadio(null, state.artist.name),
+  clearSearches: () => { clearSearches(); render(); },
 };
 
 document.addEventListener('click', (e) => {
@@ -1831,20 +2167,56 @@ seekEl.addEventListener('change', () => {
   seeking = false;
 });
 
-// Swipe down to close full player
+// Full player: swipe down to close; swipe the cover left/right for next/previous.
 (() => {
   const p = $('#player');
-  let y0 = null;
-  p.addEventListener('touchstart', (e) => { if (!e.target.closest('input')) y0 = e.touches[0].clientY; }, { passive: true });
+  let x0 = null, y0 = null, onArt = false;
+  p.addEventListener('touchstart', (e) => {
+    if (e.target.closest('input, #pLyrics')) { y0 = null; return; }
+    x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; onArt = !!e.target.closest('#pArt');
+  }, { passive: true });
   p.addEventListener('touchend', (e) => {
-    if (y0 !== null && e.changedTouches[0].clientY - y0 > 90) actions.closePlayer();
+    if (y0 === null) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    if (onArt && Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.5) { buzz(6); dx < 0 ? player.next() : player.prev(); }
+    else if (dy > 90 && dy > Math.abs(dx)) actions.closePlayer();
     y0 = null;
   });
 })();
 
+// Mini player: swipe left/right to skip, swipe up to open.
+(() => {
+  const m = $('#mini');
+  let x0 = null, y0 = null;
+  m.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; m.classList.add('drag'); }, { passive: true });
+  m.addEventListener('touchmove', (e) => {
+    if (x0 === null) return;
+    const dx = e.touches[0].clientX - x0;
+    if (Math.abs(dx) > Math.abs(e.touches[0].clientY - y0)) m.style.transform = `translateX(${dx * 0.45}px)`;
+  }, { passive: true });
+  m.addEventListener('touchend', (e) => {
+    m.classList.remove('drag');
+    m.style.transform = '';
+    if (x0 === null) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    x0 = null;
+    const swipe = (fn) => { miniSwiped = true; buzz(6); fn(); setTimeout(() => (miniSwiped = false), 450); };
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) swipe(() => (dx < 0 ? player.next() : player.prev()));
+    else if (dy < -45 && Math.abs(dy) > Math.abs(dx)) swipe(openPlayerNow);
+  });
+})();
+
+// Tap a synced lyric line to jump there.
+$('#pLyrics').addEventListener('click', (e) => {
+  const l = e.target.closest('p[data-t]');
+  if (!l) return;
+  player.seek(+l.dataset.t);
+  if (!player.playing) player.toggle();
+});
+
 // Keyboard (desktop)
 document.addEventListener('keydown', (e) => {
-  if (e.target.matches('input, textarea')) return;
+  if (e.target.matches?.('input, textarea')) return;
   if (e.code === 'Space') { e.preventDefault(); player.toggle(); }
   else if (e.code === 'ArrowRight' && e.shiftKey) player.next();
   else if (e.code === 'ArrowLeft' && e.shiftKey) player.prev();
@@ -1852,8 +2224,11 @@ document.addEventListener('keydown', (e) => {
 });
 
 player.addEventListener('state', renderPlayerUI);
-player.addEventListener('time', renderTime);
+player.addEventListener('time', () => { renderTime(); syncLyrics(); });
+let playedTok = -1;
+player.audio.addEventListener('playing', () => { if (player.current && player.token !== playedTok) { playedTok = player.token; recordPlay(player.current); if (state.tab === 'home' && !state.artist && !state.home.page) render(); } });
 player.addEventListener('track', () => {
+  if (lyr.open) loadLyrics();
   // highlight the playing row without re-rendering inputs
   document.querySelectorAll('.row.playing').forEach((r) => r.classList.remove('playing'));
   if (state.tab !== 'settings') render();
@@ -1882,7 +2257,6 @@ async function updateStorageInfo() {
   } catch (e) {
     toast('Storage error: ' + e.message, 8000);
   }
-  if (!state.tracks.length && !localStorage.getItem('rockscene:seen')) state.tab = 'library';
   localStorage.setItem('rockscene:seen', '1');
   render();
   // Sync links: ?sync=CODE (always a full page load) or the older #sync=CODE. Also caught while the app is already open.
@@ -1898,7 +2272,14 @@ async function updateStorageInfo() {
     }
     return true;
   };
+  const sharedQ = new URLSearchParams(location.search).get('q');
   if (!(await handleLink()) && sync.code) syncNow();
+  if (sharedQ) { // a friend shared a song: search it straight away
+    history.replaceState(null, '', location.pathname);
+    Object.assign(state, { tab: 'discover', artist: null });
+    state.mood.id = null; state.disc.source = 'all';
+    runSearch(sharedQ.slice(0, 120));
+  }
   window.addEventListener('hashchange', handleLink);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && sync.code && Date.now() - lastPull > 60000) syncNow();
